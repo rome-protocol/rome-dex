@@ -4,7 +4,7 @@
 // open/increase/decrease/collect/close via the CPI precompile; Rome auto-signs
 // the EOA's external_auth PDA as the position owner+payer. Account layouts +
 // instruction bytes mirror the Solana lane (clmm-actions.ts) and the proven
-// harness/clmm-evm.test.mjs. Liquidity ops are direct-CPI (NOT the router — a
+// on-chain EVM-lane flow. Liquidity ops are direct-CPI (NOT the router — a
 // contract can't sign the user's position PDA). Cold PDA is bootstrapped from
 // gas via swap_gas_to_lamports so a brand-new EVM user can open a position.
 // Pool accounts + endpoints come from the active chain's clmm config.
@@ -12,12 +12,14 @@
 import { Connection, PublicKey, SystemProgram } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { ethers } from "ethers";
-import { CPI_PRECOMPILE, evmPdaFor } from "./walletActions";
+import { CPI_PRECOMPILE, evmPdaFor, evmSigner } from "./walletActions";
 import { resolveGas } from "./gas";
+import { sendAndConfirm, markSetup } from "./txWait.mjs";
 import { requireEvmProvider } from "./evmWallet";
 import { clmmConfig, type ClmmConfigFlat } from "./clmm";
 import type { ChainConfig } from "./chains/types";
 import { tickArrayStartIndex } from "./clmm-quote";
+import { setPriceData } from "./clmmReprice.mjs";
 
 const TOKEN = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const HELPER = "0xff00000000000000000000000000000000000009";
@@ -60,12 +62,9 @@ export function tickArrayFor(chain: ChainConfig, tick: number, cfgIn?: ClmmConfi
 const ata = (owner: PublicKey, mint: PublicKey) => getAssociatedTokenAddressSync(mint, owner, true);
 
 async function sendEvm(chain: ChainConfig, eoa: string, to: string, data: string): Promise<string> {
-  const provider = new ethers.BrowserProvider(requireEvmProvider(), { chainId: Number(chain.chainId), name: chain.name.toLowerCase() });
-  const signer = await provider.getSigner();
+  const signer = await evmSigner(chain);
   const g = await resolveGas({ from: eoa, to, data }, chain.evmRpc);
-  const tx = await signer.sendTransaction({ to, data, type: 2, value: 0n, ...g });
-  await tx.wait(1);
-  return tx.hash;
+  return sendAndConfirm(signer, { to, data, type: 2, value: 0n, ...g }, chain.evmRpc);
 }
 const cpi = (chain: ChainConfig, eoa: string, accounts: readonly (readonly [string, boolean, boolean])[], data: Buffer, cfgIn?: ClmmConfigFlat) =>
   sendEvm(chain, eoa, CPI_PRECOMPILE, CPI_IFACE.encodeFunctionData("invoke", [b32(new PublicKey((cfgIn ?? cfgOf(chain)).program)), accounts, "0x" + data.toString("hex")]));
@@ -82,6 +81,8 @@ export interface EvmStage { (s: "setup" | "confirm"): void }
 export interface EvmOpenParams {
   eoa: string; tickLower: number; tickUpper: number;
   liquidity: bigint; amount0Max: bigint; amount1Max: bigint;
+  /** The preview's price while no position holds liquidity (depositSetPrice): SetPrice is the first CPI. */
+  setPrice?: bigint | null;
   onStage?: EvmStage;
 }
 
@@ -112,11 +113,16 @@ export async function openPositionEvm(chain: ChainConfig, p: EvmOpenParams, cfgI
       setup.push({ to: HELPER, data: HELPER_IFACE.encodeFunctionData("create_ata", [p.eoa, b32(mint)]) });
     }
   }
-  if (setup.length) { p.onStage?.("setup"); for (const s of setup) await sendEvm(chain, p.eoa, s.to, s.data); }
+  if (setup.length) { p.onStage?.("setup"); for (const s of setup) await sendEvm(chain, p.eoa, s.to, s.data).catch((e) => { throw markSetup(e); }); }
 
-  // OpenPosition (payer = owner = PDA, auto-signed) then IncreaseLiquidity.
+  // SetPrice (no signer) when no position holds liquidity, then OpenPosition (payer = owner = PDA, auto-signed), then IncreaseLiquidity. A band already held is only added to.
   p.onStage?.("confirm");
-  await cpi(chain, p.eoa, [meta(pool, false, false), meta(position, false, true), meta(owner, true, false), meta(owner, true, true), meta(SystemProgram.programId, false, false)], openData(p.tickLower, p.tickUpper, bump), cfg);
+  if (p.setPrice != null) await cpi(chain, p.eoa, [meta(pool, false, true)], setPriceData(p.setPrice), cfg).catch((e) => { throw markSetup(e); });
+  const held = await connFor(chain).getAccountInfo(position).catch(() => null);
+  const alreadyOpen = !!held && held.data.length > 0 && held.data[0] === 1;
+  if (!alreadyOpen) {
+    await cpi(chain, p.eoa, [meta(pool, false, false), meta(position, false, true), meta(owner, true, false), meta(owner, true, true), meta(SystemProgram.programId, false, false)], openData(p.tickLower, p.tickUpper, bump), cfg).catch((e) => { throw markSetup(e); });
+  }
   const txHash = await cpi(chain, p.eoa, liqMetas(cfg, owner, position, taL, taU), incData(p.liquidity, p.amount0Max, p.amount1Max), cfg);
   return { txHash, position: position.toBase58() };
 }
@@ -133,10 +139,22 @@ export async function decreaseLiquidityEvm(chain: ChainConfig, eoa: string, tick
   const [position] = positionPda(chain, owner, tickLower, tickUpper, cfg);
   return cpi(chain, eoa, liqMetas(cfg, owner, position, tickArrayFor(chain, tickLower, cfg)!, tickArrayFor(chain, tickUpper, cfg)!), decData(liquidity, min0, min1), cfg);
 }
-export async function collectFeesEvm(chain: ChainConfig, eoa: string, tickLower: number, tickUpper: number, cfgIn?: ClmmConfigFlat): Promise<string> {
+/** Collect fees. The program only credits earned fees to a position when its liquidity changes, so Collect alone pays nothing on a
+ *  position that is earning: a decrease of 0 liquidity first brings the fees up to date. On this lane that is two wallet prompts;
+ *  `onStep(1 | 2, 2)` is called before each. `poke` false: a position with no liquidity left has nothing to bring up to date. */
+export async function collectFeesEvm(chain: ChainConfig, eoa: string, tickLower: number, tickUpper: number, cfgIn?: ClmmConfigFlat, opts: { poke?: boolean; onStep?: (step: number, of: number) => void } = {}): Promise<string> {
   const cfg = cfgIn ?? cfgOf(chain);
   const owner = evmPdaFor(eoa, chain.romeEvmProgramId);
   const [position] = positionPda(chain, owner, tickLower, tickUpper, cfg);
+  const poke = opts.poke ?? true;
+  const of = poke ? 2 : 1;
+  if (poke) {
+    const taL = tickArrayFor(chain, tickLower, cfg), taU = tickArrayFor(chain, tickUpper, cfg);
+    if (!taL || !taU) throw new Error("This position's band is outside the pool's active range");
+    opts.onStep?.(1, of);
+    await cpi(chain, eoa, liqMetas(cfg, owner, position, taL, taU), decData(0n, 0n, 0n), cfg);
+  }
+  opts.onStep?.(of, of);
   return cpi(chain, eoa, [meta(new PublicKey(cfg.pool), false, false), meta(position, false, true), meta(owner, true, false), meta(ata(owner, new PublicKey(cfg.mint0)), false, true), meta(ata(owner, new PublicKey(cfg.mint1)), false, true), meta(new PublicKey(cfg.vault0), false, true), meta(new PublicKey(cfg.vault1), false, true), meta(TOKEN, false, false)], collectData(), cfg);
 }
 export async function closePositionEvm(chain: ChainConfig, eoa: string, tickLower: number, tickUpper: number, cfgIn?: ClmmConfigFlat): Promise<string> {

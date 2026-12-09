@@ -1,30 +1,41 @@
 "use client";
 
-// OpenOrders — the connected wallet's limit + DCA orders. Wallet-only: reads the
-// tracked order PDAs from localStorage (keyed by the Solana owner pubkey) and
-// hydrates live state via readOrders (getMultipleAccountsInfo). Open rows can be
-// cancelled (refunds the input escrow). Orders are Solana-lane, so this reads
-// the connected Solana wallet.
+// OpenOrders — the connected wallet's limit + DCA orders, read from the chain
+// (ordersOfWallet: every order the wallet owns, not only the ones this browser
+// placed) plus this browser's own records for an order the chain read has not
+// caught up with. Live state via readOrders. A row is drawn with the pool the
+// ORDER names, looked up in the active chain's pools: an order of another
+// chain finds no pool here and is not shown with this chain's pair or decimals.
+// Open rows can be cancelled (refunds the input escrow); filled rows can be closed (the rent of the order and its escrow
+// comes back to the owner who paid it). Dual-lane: the Solana
+// wallet's own key, and the EVM wallet's external_auth PDA.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useWallet } from "./WalletContext";
+import { useFeature } from "./Features";
 import { useActiveChain } from "@/lib/chains/store";
-import { poolForTier, evmPdaFor, type Pool } from "@/lib/walletActions";
+import { pairsOf, evmPdaFor, type Pool } from "@/lib/walletActions";
+import { poolOfOrder } from "@/lib/orderDiscover.mjs";
 import {
-  loadTrackedOrders,
+  ordersOfWallet,
   readOrders,
   cancelOrder,
   cancelOrderEvm,
+  closeFilledOrder,
+  closeFilledOrderEvm,
   OrderStatus,
-  type StoredOrder,
   type OrderWithPda,
 } from "@/lib/orders";
-import { PairGlyphs } from "@/components/PairGlyphs";
+import { priceText } from "@/lib/orderView.mjs";
+import { PairIcon } from "@/components/TokenIcon";
 import { fmtRaw } from "@/lib/format";
 import { toTxStatus } from "@/lib/txerror";
+import { explorerUrl } from "@/lib/explorer";
+import { ArrowRight, OutIcon } from "@/components/Icons";
 
 interface Row {
-  stored: StoredOrder;
+  /** DCA when the order has an interval, else a one-shot limit: read from the order itself. */
+  kind: "limit" | "dca";
   order: OrderWithPda;
   pool: Pool;
   lane: "sol" | "evm";
@@ -55,15 +66,16 @@ function impliedPrice(o: OrderWithPda, pool: Pool): string {
   if (o.minOutPerTranche <= 0n || o.trancheIn <= 0n) return "Market";
   const decSrc = o.aToB ? pool.decimalsA : pool.decimalsB;
   const decDst = o.aToB ? pool.decimalsB : pool.decimalsA;
-  const P = 1_000_000n; // display precision
+  const P = 10n ** 12n; // display precision: enough digits for small prices (never 0.000000 for a real price)
   const scaled = (o.minOutPerTranche * P * 10n ** BigInt(decSrc)) / (o.trancheIn * 10n ** BigInt(decDst));
-  const price = Number(scaled) / Number(P);
-  return price < 1 ? price.toFixed(6) : price.toFixed(4);
+  const t = priceText(Number(scaled) / Number(P));
+  return t || "Market";
 }
 
 export default function OpenOrders() {
   const wallet = useWallet();
   const { chain } = useActiveChain();
+  const polish = useFeature("trade-polish");
   // Dual-lane: orders are tracked under their owner key — the Solana or EVM lane
   // pubkey on the Solana lane, the external_auth PDA on the EVM lane. Read both.
   const solOwner = wallet.solana;
@@ -71,25 +83,37 @@ export default function OpenOrders() {
   const anyWallet = Boolean(solOwner || evmOwner);
   const [rows, setRows] = useState<Row[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [status, setStatus] = useState<{ kind: "err" | "cancelled" | "pending" | "ok"; msg: string } | null>(null);
+  const [status, setStatus] = useState<{ kind: "err" | "cancelled" | "pending" | "ok" | "confirming"; msg: string; txHash?: string } | null>(null);
   const [cancelling, setCancelling] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     if (!anyWallet || !chain) { setRows([]); setLoaded(true); return; }
     try {
+      setStatus((st) => (st?.kind === "err" ? null : st));
       const sources: { key: string; lane: "sol" | "evm" }[] = [];
       if (solOwner) sources.push({ key: solOwner, lane: "sol" });
       if (evmOwner) sources.push({ key: evmOwner, lane: "evm" });
-      const tracked = sources.flatMap((s) => loadTrackedOrders(s.key).map((t) => ({ t, lane: s.lane })));
-      if (!tracked.length) { setRows([]); setLoaded(true); return; }
-      const live = await readOrders(chain, tracked.map(({ t }) => t.pda));
-      const byPda = new Map(live.map((o) => [o.pda, o]));
+      const pools = pairsOf(chain, []).flatMap((p) => p.tiers);
       const built: Row[] = [];
-      for (const { t: stored, lane } of tracked) {
-        const order = byPda.get(stored.pda);
-        if (!order) continue; // account gone (closed) — drop from the view
-        built.push({ stored, order, pool: poolForTier(chain, stored.tier, stored.pairId), lane });
+      let readFailed = false;
+      let partial = false;
+      for (const { key, lane } of sources) {
+        let pdas: string[];
+        try {
+          const r = await ordersOfWallet(chain, key);
+          pdas = r.pdas;
+          if (!r.chainRead) partial = true;
+        } catch { readFailed = true; continue; }
+        const live = await readOrders(chain, pdas);
+        for (const order of live) {
+          if (order.owner !== key) continue; // a record of someone else's order is never listed
+          const pool = poolOfOrder(order.pool, pools);
+          if (!pool) continue; // not a pool of this chain: never drawn with this chain's pair or decimals
+          built.push({ kind: order.intervalSecs > 0n ? "dca" : "limit", order, pool, lane });
+        }
       }
+      if (readFailed && !built.length) setStatus({ kind: "err", msg: "Your orders could not be read from the chain right now. Try again in a moment." });
+      else if (partial || readFailed) setStatus({ kind: "err", msg: "Orders placed from another browser could not be read right now. Try again in a moment." });
       setRows(built);
     } catch (e) {
       const { message } = toTxStatus(e);
@@ -101,22 +125,27 @@ export default function OpenOrders() {
 
   useEffect(() => { setLoaded(false); refresh(); }, [refresh]);
 
-  async function onCancel(row: Row) {
+  // Cancel an open order, or close a filled one: the same accounts, the owner signs and pays the transaction.
+  async function onCancel(row: Row, close = false) {
     if (!chain) return;
     setCancelling(row.order.pda);
-    setStatus({ kind: "pending", msg: "Cancelling order…" });
+    setStatus({ kind: "pending", msg: close ? "Closing order…" : "Cancelling order…" });
     try {
       const order = { pda: row.order.pda, inputEscrow: row.order.inputEscrow, aToB: row.order.aToB, pool: row.pool };
       if (row.lane === "evm" && wallet.evm) {
-        await cancelOrderEvm(chain, { eoa: wallet.evm, order });
+        await (close ? closeFilledOrderEvm : cancelOrderEvm)(chain, { eoa: wallet.evm, order });
       } else if (row.lane === "sol" && wallet.solana) {
-        await cancelOrder(chain, { ownerPubkey: wallet.solana, order });
+        await (close ? closeFilledOrder : cancelOrder)(chain, { ownerPubkey: wallet.solana, order });
       } else return;
-      setStatus({ kind: "ok", msg: "Order cancelled and your input refunded." });
+      setStatus({ kind: "ok", msg: close ? "Order closed and its rent returned to you." : "Order cancelled and your input refunded." });
       await refresh();
     } catch (e) {
-      const { cancelled, message } = toTxStatus(e);
-      setStatus({ kind: cancelled ? "cancelled" : "err", msg: message });
+      const t = toTxStatus(e);
+      if (t.confirming) {
+        setStatus({ kind: "confirming", msg: t.message, txHash: t.confirming.txHash });
+      } else {
+        setStatus({ kind: t.cancelled ? "cancelled" : "err", msg: t.message });
+      }
     } finally {
       setCancelling(null);
     }
@@ -126,9 +155,10 @@ export default function OpenOrders() {
 
   return (
     <div style={{ marginTop: 28 }} data-testid="open-orders">
+      {/* trade-polish: this card's one live region, with the status line's own words (order cancelled, or why it stopped) */}
+      {polish && <div className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="open-orders-live">{status && status.kind !== "pending" ? status.msg : ""}</div>}
       <div className="sc-head" style={{ marginBottom: 14 }}>
         <div>
-          <div className="eyebrow">Limit &amp; DCA</div>
           <h2 style={{ fontSize: 20 }}>Open orders</h2>
         </div>
       </div>
@@ -136,15 +166,17 @@ export default function OpenOrders() {
       {status && status.kind !== "pending" && (
         <div className={`note ${status.kind}`} data-testid="open-orders-status" style={{ marginBottom: 12 }}>
           {status.msg}
+          {status.kind === "confirming" && status.txHash && chain && <> · <a data-testid="open-orders-tx" href={explorerUrl(status.txHash, chain)} target="_blank" rel="noopener noreferrer">view tx<OutIcon size={12} className="lnk-ico" /></a></>}
         </div>
       )}
 
-      {!loaded ? (
+      {wallet.ready && !anyWallet ? (
+        <div className="card" data-testid="open-orders-connect" style={{ color: "var(--muted)" }}>Connect a wallet to see your open orders.</div>
+      ) : !loaded || !wallet.ready ? (
         <div className="card" style={{ color: "var(--muted)" }}>Loading orders…</div>
       ) : rows.length === 0 ? (
         <div className="card" data-testid="open-orders-empty" style={{ color: "var(--muted)" }}>
           No open orders.
-          {!anyWallet && <div style={{ marginTop: 6, fontSize: 13.5 }}>Connect an EVM or Solana wallet to view your limit &amp; DCA orders.</div>}
         </div>
       ) : (
         <div className="card" style={{ padding: 0, overflowX: "auto" }}>
@@ -167,26 +199,27 @@ export default function OpenOrders() {
                 const decSrc = order.aToB ? pool.decimalsA : pool.decimalsB;
                 const srcSym = order.aToB ? pool.symbolA : pool.symbolB;
                 const dstSym = order.aToB ? pool.symbolB : pool.symbolA;
-                const side = order.aToB ? "Sell" : "Buy";
                 const filledPct = order.amountInTotal > 0n
                   ? Number(order.amountInTotal - order.remainingIn) * 100 / Number(order.amountInTotal)
                   : 0;
                 const price = impliedPrice(order, pool);
                 const eff = effectiveStatus(order, nowSecs);
                 const isOpen = order.status === OrderStatus.Open;
+                const isFilled = order.status === OrderStatus.Filled;
                 return (
                   <tr key={order.pda} data-testid={`order-row-${order.pda}`}>
                     <td>
                       <div className="pair">
-                        <PairGlyphs a={pool.symbolA} b={pool.symbolB} />
+                        <PairIcon a={{ symbol: pool.symbolA }} b={{ symbol: pool.symbolB }} />
                         <b>{pool.symbolA} / {pool.symbolB}</b>
                       </div>
                     </td>
                     <td>
-                      <span className={order.aToB ? "down" : "up"} style={{ fontWeight: 600 }}>{side}</span>
-                      <div style={{ fontSize: 13.5, color: "var(--faint)" }}>{srcSym} → {dstSym}</div>
+                      {/* An order always sells its input token: the label says so, and names the token */}
+                      <span style={{ fontWeight: 600 }} data-testid={`order-side-${order.pda}`}>Sell {srcSym}</span>
+                      <div style={{ fontSize: 13.5, color: "var(--faint)" }}>{srcSym}<ArrowRight size={12} className="lnk-arrow" /><span className="sr-only"> to </span>{dstSym}</div>
                     </td>
-                    <td><span className="badge tier">{row.stored.kind === "dca" ? "DCA" : "Limit"}</span></td>
+                    <td><span className="badge tier">{row.kind === "dca" ? "DCA" : "Limit"}</span></td>
                     <td className="r-right mono">{fmtRaw(order.amountInTotal, decSrc)} {srcSym}</td>
                     <td className="r-right mono">{price === "Market" ? "Market" : `${price} ${dstSym}`}</td>
                     <td className="r-right mono">{filledPct.toFixed(filledPct > 0 && filledPct < 1 ? 2 : 0)}%</td>
@@ -201,6 +234,17 @@ export default function OpenOrders() {
                           disabled={cancelling === order.pda}
                         >
                           {cancelling === order.pda ? "Cancelling…" : "Cancel"}
+                        </button>
+                      )}
+                      {isFilled && (
+                        <button
+                          className="btn ghost"
+                          data-testid={`order-close-${order.pda}`}
+                          style={{ padding: "7px 12px", fontSize: 13.5 }}
+                          onClick={() => onCancel(row, true)}
+                          disabled={cancelling === order.pda}
+                        >
+                          {cancelling === order.pda ? "Closing…" : "Close"}
                         </button>
                       )}
                     </td>

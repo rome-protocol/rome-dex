@@ -1,10 +1,11 @@
 /**
  * pools.spec.ts — Pools table.
  *
- * Stat tiles render, the table has ≥1 live row carrying a fee-tier badge and a
- * dual-lane access badge, and clicking a row navigates to /pools/<id>.
+ * Stat tiles render, the table has ≥1 live row carrying a fee-tier badge,
+ * and clicking a row navigates to /pools/<id>.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
+import { pickChain } from "./helpers";
 
 test.describe("Pools screen", () => {
   test.beforeEach(async ({ page }) => {
@@ -15,11 +16,14 @@ test.describe("Pools screen", () => {
   test("stat tiles render", async ({ page }) => {
     const tiles = page.locator(".stats .stat");
     await expect(tiles).toHaveCount(4);
-    await expect(page.locator(".stats")).toContainText("Total value locked");
+    await expect(page.locator(".stats")).toContainText("TVL");
+    await expect(page.locator(".stats")).toContainText("24h Vol");
     await expect(page.locator(".stats")).toContainText("Pools");
+    // no explaining sub-line under a figure: a note goes in a tooltip
+    await expect(page.locator(".stats .stat .sub")).toHaveCount(0);
   });
 
-  test("table renders ≥1 live pool row with tier + dual-lane badges", async ({ page }) => {
+  test("table renders ≥1 live pool row with a tier badge and no access column", async ({ page }) => {
     // Rows hydrate after /api/pools resolves.
     const rows = page.getByTestId("pool-row");
     await expect(rows.first()).toBeVisible({ timeout: 15_000 });
@@ -28,15 +32,17 @@ test.describe("Pools screen", () => {
 
     const first = rows.first();
     await expect(first.locator(".badge.tier")).toBeVisible();
-    await expect(first.locator(".badge.dual")).toContainText("dual-lane");
+    await expect(page.locator("table.tbl thead")).not.toContainText("Access");
   });
 
+  // Hadrian (the default chain) carries only USDC/SOL since the canonical fresh stack (the USDC-ETH pool was abandoned); Esquiline lists both.
   test("table shows BOTH pairs (USDC/SOL and USDC/ETH)", async ({ page }) => {
+    await pickChain(page, "121212");
     const rows = page.getByTestId("pool-row");
     await expect(rows.first()).toBeVisible({ timeout: 15_000 });
     const table = page.locator("table.tbl");
-    await expect(table).toContainText("USDC / SOL");
-    await expect(table).toContainText("USDC / ETH");
+    await expect(table).toContainText("SOL / USDC");
+    await expect(table).toContainText("ETH / USDC");
   });
 
   test("clicking a row navigates to /pools/<poolId>", async ({ page }) => {

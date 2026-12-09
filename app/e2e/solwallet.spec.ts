@@ -1,10 +1,10 @@
-// Solana wallet picker — operator bug: "no way to connect via solflare, it
-// automatically connects with phantom." With more than one Solana wallet
+// Solana wallet picker: with more than one Solana wallet
 // extension installed, connecting the SOL lane must offer a choice; with
 // exactly one, it connects directly. Providers are stubbed via addInitScript
 // (no real extensions in CI).
 
-import { test, expect, type Page } from "@playwright/test";
+import { type Page } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 const PHANTOM_PK = "9wJGNGWdFaotGrqBEuAkujhnRi94vyadDS4vz8YeiAds";
 const SOLFLARE_PK = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
@@ -44,15 +44,15 @@ async function stubSolflare(page: Page) {
   }, { pk: SOLFLARE_PK });
 }
 
-test.describe("Solana wallet picker", () => {
-  test("two wallets detected → picker offers both, no auto-connect", async ({ page }) => {
+test.describe("Wallet chooser — several Solana wallets", () => {
+  test("two wallets detected → the chooser offers both, no auto-connect", async ({ page }) => {
     await stubPhantom(page);
     await stubSolflare(page);
     await page.goto("/");
-    await page.getByTestId("wallet-pill-solana").click();
-    await expect(page.getByTestId("sol-wallet-picker")).toBeVisible();
-    await expect(page.getByTestId("sol-wallet-option-phantom")).toBeVisible();
-    await expect(page.getByTestId("sol-wallet-option-solflare")).toBeVisible();
+    await page.getByTestId("connect-wallet").click();
+    await expect(page.getByTestId("wallet-chooser")).toBeVisible();
+    await expect(page.getByTestId("wallet-option-solana-phantom")).toBeVisible();
+    await expect(page.getByTestId("wallet-option-solana-solflare")).toBeVisible();
     const connected = await page.evaluate(() => {
       const w = window as unknown as Record<string, unknown>;
       return { ph: Boolean(w.__phantomConnected), sf: Boolean(w.__solflareConnected) };
@@ -64,9 +64,9 @@ test.describe("Solana wallet picker", () => {
     await stubPhantom(page);
     await stubSolflare(page);
     await page.goto("/");
-    await page.getByTestId("wallet-pill-solana").click();
-    await page.getByTestId("sol-wallet-option-solflare").click();
-    await expect(page.getByTestId("wallet-pill-solana")).toContainText(SOLFLARE_PK.slice(0, 4));
+    await page.getByTestId("connect-wallet").click();
+    await page.getByTestId("wallet-option-solana-solflare").click();
+    await expect(page.getByTestId("wallet-account")).toContainText(SOLFLARE_PK.slice(0, 4));
     const connected = await page.evaluate(() => {
       const w = window as unknown as Record<string, unknown>;
       return { ph: Boolean(w.__phantomConnected), sf: Boolean(w.__solflareConnected) };
@@ -74,11 +74,11 @@ test.describe("Solana wallet picker", () => {
     expect(connected).toEqual({ ph: false, sf: true });
   });
 
-  test("single wallet detected → connects directly, no picker", async ({ page }) => {
+  test("single wallet detected → connects directly, no chooser", async ({ page }) => {
     await stubPhantom(page);
     await page.goto("/");
-    await page.getByTestId("wallet-pill-solana").click();
-    await expect(page.getByTestId("wallet-pill-solana")).toContainText(PHANTOM_PK.slice(0, 4));
-    await expect(page.getByTestId("sol-wallet-picker")).toHaveCount(0);
+    await page.getByTestId("connect-wallet").click();
+    await expect(page.getByTestId("wallet-account")).toContainText(PHANTOM_PK.slice(0, 4));
+    await expect(page.getByTestId("wallet-chooser")).toHaveCount(0);
   });
 });

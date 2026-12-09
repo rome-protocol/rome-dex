@@ -1,7 +1,7 @@
 /**
  * farm.ts — dual-lane client for the rome-dex liquidity-mining farm.
  *
- * Mirrors harness/farm.test.mjs exactly (account layouts + instruction
+ * Mirrors the proven on-chain farm flow exactly (account layouts + instruction
  * encoders). One MasterChef-style farm: stake a rome-dex LP mint, earn the RDX
  * reward SPL over time, claim, unstake. Authority-agnostic — the same account
  * layout serves both lanes:
@@ -37,12 +37,18 @@ import {
 } from "@solana/spl-token";
 import { ethers } from "ethers";
 import {
-  CPI_PRECOMPILE, evmPdaFor, buildEvmCalldata,
+  CPI_PRECOMPILE, evmPdaFor, evmSigner, buildEvmCalldata,
   tiersOf, type AccMeta, type Pool,
 } from "./walletActions";
 import { resolveGas } from "./gas";
+import { parseAccountData, RpcReadError } from "./rpcRead.mjs";
+import { leU64, leU128 } from "./farmState.mjs";
+import { parseFarmAnswer } from "./clmmAnswer.mjs";
+import { ataBalance } from "./balances";
+import { sendAndConfirm, markSetup } from "./txWait.mjs";
 import { requireEvmProvider } from "./evmWallet";
 import { getActiveSolWallet } from "./solWallet";
+import { signAndSendSolana } from "./solTx";
 import type { ChainConfig } from "./chains/types";
 
 // ---- chain-agnostic constants ----
@@ -54,8 +60,8 @@ const SYSTEM = SystemProgram.programId;
 const ACC_PRECISION = 1_000_000_000_000n; // state.rs ACC_PRECISION (1e12)
 const SECONDS_PER_YEAR = 31_536_000n;
 
-// ---- farm config (from the active chain's dex.farm — setup-farm.mjs output) ----
-// Same object shape as the old farm.json.
+// ---- farm config (from the active chain's dex.farm) ----
+// Same object shape as the old farm record.
 interface RawFarm {
   farmProgram: string; farm: string; authority: string; bump: number;
   lpMint: string; rewardMint: string; rewardDecimals: number;
@@ -98,7 +104,7 @@ export function farmPool(chain: ChainConfig): Pool | undefined {
   return tiersOf(chain).find((t) => t.poolMint.equals(lpMint));
 }
 
-// ---- instruction encoders (mirror harness/farm.test.mjs) ----
+// ---- instruction encoders (mirror the on-chain farm flow) ----
 function u64(v: bigint): Buffer {
   const b = Buffer.alloc(8);
   b.writeBigUInt64LE(v);
@@ -147,34 +153,25 @@ const claimAccounts = (fc: FarmConfig, authority: PublicKey, ustake: PublicKey, 
 // READS — getAccountInfo + decode the Rust byte layout
 // ============================================================
 
-const leU64 = (b: Uint8Array, off: number): bigint => {
-  let v = 0n;
-  for (let i = 7; i >= 0; i--) v = (v << 8n) | BigInt(b[off + i]);
-  return v;
-};
-const leU128 = (b: Uint8Array, off: number): bigint => {
-  let v = 0n;
-  for (let i = 15; i >= 0; i--) v = (v << 8n) | BigInt(b[off + i]);
-  return v;
-};
-const leI64 = (b: Uint8Array, off: number): bigint => {
-  const u = leU64(b, off);
-  return u >= 1n << 63n ? u - (1n << 64n) : u;
-};
-
+// null = the account does not exist. A read that FAILED throws RpcReadError, so
+// "the network did not answer" is never shown as "no farm / no stake".
 async function accountData(solanaRpc: string, pk: PublicKey): Promise<Uint8Array | null> {
-  const res = await fetch(solanaRpc, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0", id: 1, method: "getAccountInfo",
-      params: [pk.toBase58(), { encoding: "base64", commitment: "confirmed" }],
-    }),
-  });
-  const d = await res.json();
-  const val = d?.result?.value;
-  if (!val?.data?.[0]) return null;
-  return Uint8Array.from(Buffer.from(val.data[0], "base64"));
+  let r: ReturnType<typeof parseAccountData>;
+  try {
+    const res = await fetch(solanaRpc, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "getAccountInfo",
+        params: [pk.toBase58(), { encoding: "base64", commitment: "confirmed" }],
+      }),
+    });
+    r = parseAccountData(res.ok, await res.json().catch(() => null));
+  } catch {
+    throw new RpcReadError("");
+  }
+  if (r.kind === "error") throw new RpcReadError("");
+  return r.kind === "found" ? (r.data as Uint8Array) : null;
 }
 
 export interface FarmState {
@@ -184,19 +181,22 @@ export interface FarmState {
   totalStaked: bigint;
 }
 
-// Farm byte offsets (state.rs FARM_LEN=202): is_init(1) bump(1) owner(32)
-// lp_mint(32) reward_mint(32) lp_vault(32) token_program(32) reward_per_second@162
-// last_update_ts@170 acc_reward_per_share@178 total_staked@194.
+// The farm's totals come from the site (/api/farm, the indexer's snapshot), never from the chain. A failed
+// answer (503 when the data is stale) throws RpcReadError; null = the farm account does not exist.
 export async function readFarm(chain: ChainConfig): Promise<FarmState | null> {
-  const fc = farmConfig(chain);
-  const b = await accountData(chain.solanaRpc, fc.farm);
-  if (!b || b.length < 202) return null;
-  return {
-    rewardPerSecond: leU64(b, 162),
-    lastUpdateTs: leI64(b, 170),
-    accRewardPerShare: leU128(b, 178),
-    totalStaked: leU64(b, 194),
-  };
+  farmConfig(chain); // a chain without a farm throws here
+  let status = 0;
+  let body: unknown = null;
+  try {
+    const res = await fetch(`/api/farm?chain=${encodeURIComponent(chain.chainId)}`, { cache: "no-store" });
+    status = res.status;
+    body = await res.json().catch(() => null);
+  } catch {
+    throw new RpcReadError("");
+  }
+  const a = parseFarmAnswer(status, body);
+  if (!a.ok) throw new RpcReadError("");
+  return a.farm;
 }
 
 export interface UserStakeState {
@@ -262,49 +262,9 @@ export async function userStakeExists(chain: ChainConfig, authority: PublicKey):
 // SOLANA LANE — the Solana wallet signs a native tx; app submits to chain.solanaRpc
 // ============================================================
 
-async function sendSolana(solanaRpc: string, ixs: TransactionInstruction[], feePayer: PublicKey): Promise<string> {
-  const sol = getActiveSolWallet();
-  if (!sol) throw new Error("Solana wallet not connected");
-
-  const bhRes = await fetch(solanaRpc, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getLatestBlockhash", params: [{ commitment: "confirmed" }] }),
-  });
-  const { blockhash, lastValidBlockHeight } = (await bhRes.json()).result.value;
-
-  const tx = new Transaction({ recentBlockhash: blockhash, feePayer });
-  for (const ix of ixs) tx.add(ix);
-
-  // The Solana wallet SIGNS only; the app submits to Rome's substrate RPC — the
-  // rome-dex farm lives there, not on the wallet-default public cluster.
-  const signed = await sol.signTransaction(tx);
-  const sendRes = await fetch(solanaRpc, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [signed.serialize().toString("base64"), { encoding: "base64", preflightCommitment: "confirmed" }] }),
-  });
-  const sendJson = await sendRes.json();
-  if (sendJson.error) throw new Error(sendJson.error.message || JSON.stringify(sendJson.error));
-  const signature = sendJson.result as string;
-
-  for (let i = 0; i < 10; i++) {
-    await new Promise((r) => setTimeout(r, 3000));
-    const statusRes = await fetch(solanaRpc, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSignatureStatuses", params: [[signature], { searchTransactionHistory: true }] }),
-    });
-    const conf = (await statusRes.json()).result?.value?.[0]?.confirmationStatus;
-    if (conf === "confirmed" || conf === "finalized") break;
-    const slotRes = await fetch(solanaRpc, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBlockHeight", params: [] }),
-    });
-    if ((await slotRes.json()).result > lastValidBlockHeight) throw new Error("Transaction expired (block height exceeded)");
-  }
-  return signature;
+async function sendSolana(chain: ChainConfig, ixs: TransactionInstruction[], feePayer: PublicKey): Promise<string> {
+  if (!getActiveSolWallet()) throw new Error("Solana wallet not connected");
+  return signAndSendSolana({ solanaRpc: chain.solanaRpc, cluster: chain.solanaCluster, feePayer, ixs });
 }
 
 const farmIx = (programId: PublicKey, accounts: AccMeta[], data: Buffer): TransactionInstruction =>
@@ -316,31 +276,30 @@ const farmIx = (programId: PublicKey, accounts: AccMeta[], data: Buffer): Transa
 
 async function sendEvmInvoke(chain: ChainConfig, eoa: string, accounts: AccMeta[], data: Buffer, program: PublicKey, priorityFeeGwei?: number): Promise<string> {
   const calldata = buildEvmCalldata(accounts, data, program);
-  const provider = new ethers.BrowserProvider(requireEvmProvider(), { chainId: Number(chain.chainId), name: chain.name.toLowerCase() });
-  const signer = await provider.getSigner();
+  const signer = await evmSigner(chain);
   const { maxFeePerGas, maxPriorityFeePerGas, gasLimit } = await resolveGas({ from: eoa, to: CPI_PRECOMPILE, data: calldata, priorityFeeGwei }, chain.evmRpc);
-  const tx = await signer.sendTransaction({ to: CPI_PRECOMPILE, data: calldata, type: 2, maxFeePerGas, maxPriorityFeePerGas, gasLimit, value: 0n });
-  await tx.wait(1);
-  return tx.hash;
+  return sendAndConfirm(signer, { to: CPI_PRECOMPILE, data: calldata, type: 2, maxFeePerGas, maxPriorityFeePerGas, gasLimit, value: 0n }, chain.evmRpc);
 }
 
 // Create the caller's ATA for `mint` (owned by their external_auth PDA) via the
 // HELPER precompile directly. On the EVM lane a CPI to the ATA program's
 // createIdempotent does NOT emulate (Rome only special-cases account creation
 // through its own HELPER/ATA precompiles, not a third-party CPI), so the reward
-// ATA is provisioned this way — the same path the DEX router uses. Verified on
-// Hadrian (harness/probe-farm2.mjs). No-op when the ATA already exists.
+// ATA is provisioned this way — the same path the EVM swap and liquidity setup uses (lib/directPath.ts). Verified on
+// Hadrian. No-op when the ATA already exists.
 const HELPER_ADDRESS = "0xff00000000000000000000000000000000000009";
 const HELPER_IFACE = new ethers.Interface([
   "function create_ata(address user, bytes32 mint)",
   "function swap_gas_to_lamports(uint64 lamports)",
 ]);
 async function sendEvmHelper(chain: ChainConfig, eoa: string, data: string, priorityFeeGwei?: number): Promise<void> {
-  const provider = new ethers.BrowserProvider(requireEvmProvider(), { chainId: Number(chain.chainId), name: chain.name.toLowerCase() });
-  const signer = await provider.getSigner();
+  const signer = await evmSigner(chain);
   const { maxFeePerGas, maxPriorityFeePerGas, gasLimit } = await resolveGas({ from: eoa, to: HELPER_ADDRESS, data, priorityFeeGwei }, chain.evmRpc);
-  const tx = await signer.sendTransaction({ to: HELPER_ADDRESS, data, type: 2, maxFeePerGas, maxPriorityFeePerGas, gasLimit, value: 0n });
-  await tx.wait(1);
+  try {
+    await sendAndConfirm(signer, { to: HELPER_ADDRESS, data, type: 2, maxFeePerGas, maxPriorityFeePerGas, gasLimit, value: 0n }, chain.evmRpc);
+  } catch (e) {
+    throw markSetup(e); // account setup, not the action itself
+  }
 }
 async function evmCreateAta(chain: ChainConfig, eoa: string, mint: PublicKey, priorityFeeGwei?: number): Promise<void> {
   await sendEvmHelper(chain, eoa, HELPER_IFACE.encodeFunctionData("create_ata", [eoa, "0x" + mint.toBuffer().toString("hex")]), priorityFeeGwei);
@@ -396,9 +355,9 @@ export async function stakeLP(p: FarmWriteParams): Promise<string> {
     const ixs: TransactionInstruction[] = [];
     if (needInit) ixs.push(farmIx(fc.farmProgram, initUserStakeAccounts(fc, authority, ustake, authority), initUserStakeData()));
     ixs.push(farmIx(fc.farmProgram, stakeAccounts(fc, authority, ustake, userLp), stakeData(amount)));
-    return sendSolana(chain.solanaRpc, ixs, authority);
+    return sendSolana(chain, ixs, authority);
   }
-  // EVM lane, MEASURED 2026-07-09 (fresh wallet on live Hadrian): InitUserStake
+  // EVM lane, MEASURED (fresh wallet on live Hadrian): InitUserStake
   // LANDS via the CPI precompile once the external_auth PDA holds rent lamports
   // — the proxy DOES materialise the farm program's created account (the old
   // "third-party creates never emulate" constraint is stale; a cold PDA fails
@@ -407,7 +366,7 @@ export async function stakeLP(p: FarmWriteParams): Promise<string> {
   if (needInit) {
     p.onSetup?.("One-time staking setup…");
     await evmEnsurePdaLamports(chain, p.address, authority, p.priorityFeeGwei);
-    await sendEvmInvoke(chain, p.address, initUserStakeAccounts(fc, authority, ustake, authority), initUserStakeData(), fc.farmProgram, p.priorityFeeGwei);
+    await sendEvmInvoke(chain, p.address, initUserStakeAccounts(fc, authority, ustake, authority), initUserStakeData(), fc.farmProgram, p.priorityFeeGwei).catch((e) => { throw markSetup(e); });
   }
   return sendEvmInvoke(chain, p.address, stakeAccounts(fc, authority, ustake, userLp), stakeData(amount), fc.farmProgram, p.priorityFeeGwei);
 }
@@ -422,7 +381,7 @@ export async function unstakeLP(p: FarmWriteParams): Promise<string> {
   const userLp = await ataFor(authority, fc.lpMint);
 
   if (p.lane === "solana") {
-    return sendSolana(chain.solanaRpc, [farmIx(fc.farmProgram, unstakeAccounts(fc, authority, ustake, userLp), unstakeData(amount))], authority);
+    return sendSolana(chain, [farmIx(fc.farmProgram, unstakeAccounts(fc, authority, ustake, userLp), unstakeData(amount))], authority);
   }
   return sendEvmInvoke(chain, p.address, unstakeAccounts(fc, authority, ustake, userLp), unstakeData(amount), fc.farmProgram, p.priorityFeeGwei);
 }
@@ -441,7 +400,7 @@ export async function claimRewards(p: FarmWriteParams): Promise<string> {
     const ixs: TransactionInstruction[] = [];
     if (needAta) ixs.push(createAssociatedTokenAccountIdempotentInstruction(authority, userReward, authority, fc.rewardMint));
     ixs.push(farmIx(fc.farmProgram, claimAccounts(fc, authority, ustake, userReward), claimData()));
-    return sendSolana(chain.solanaRpc, ixs, authority);
+    return sendSolana(chain, ixs, authority);
   }
   // EVM: create the reward ATA (owned by the external_auth PDA) via the HELPER
   // precompile, then claim. Both in-flow, user-signed — no pre-creation.
@@ -457,11 +416,7 @@ export async function stakeableLp(chain: ChainConfig, lane: Lane, address: strin
   const fc = farmConfig(chain);
   const authority = authorityFor(chain, lane, address);
   const ata = await ataFor(authority, fc.lpMint);
-  const res = await fetch(chain.solanaRpc, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getTokenAccountBalance", params: [ata.toBase58()] }),
-  });
-  const amt = (await res.json())?.result?.value?.amount;
-  return amt ? BigInt(amt) : 0n;
+  const bal = await ataBalance(chain.solanaRpc, ata);
+  if (bal === null) throw new RpcReadError("");
+  return bal;
 }

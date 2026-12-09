@@ -1,0 +1,6 @@
+# The Lean release the proofs are checked with, pinned here and not in PINS: formal/TRUSTED holds the SHA-256 of this file, so a change of the tool is a
+# visible change to TRUSTED. Plain key=value, read by formal/check.sh. The release bundles the compiler, Lake, `lake comparator` and the kernels it replays the
+# proofs on; the archive is the Linux x86_64 one, by SHA-256, and the commit is the one `lean --version` must report.
+FORMAL_LEAN_VERSION=4.36.0
+FORMAL_LEAN_LINUX_AMD64_SHA256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+FORMAL_LEAN_COMMIT=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9

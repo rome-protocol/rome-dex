@@ -4,7 +4,7 @@
  * Asserts the 4 tabs exist, active-tab state is exposed via aria-selected (a
  * stable ARIA hook, not a CSS class), and clicking a tab navigates.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 const TABS = [
   { testid: "tab-swap", label: "Swap", path: "/" },

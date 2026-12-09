@@ -26,7 +26,7 @@ pub enum OrderError {
     /// The signer is not the order owner.
     #[error("Unauthorized")]
     Unauthorized,
-    /// The order is not open (already filled, cancelled, or expired).
+    /// The order is not in the state this instruction needs.
     #[error("Order not open")]
     NotOpen,
     /// The order has not expired yet (CrankExpired called too early).
@@ -41,7 +41,7 @@ pub enum OrderError {
     /// Order parameters are invalid (zero amount, tranche > total, etc.).
     #[error("Invalid order parameters")]
     InvalidParams,
-    /// The realized net output fell below the order's per-tranche minimum.
+    /// Reserved, unused (the DEX enforces the per-tranche floor).
     #[error("Output below minimum")]
     BelowMinimum,
     /// Arithmetic overflowed.
@@ -50,6 +50,12 @@ pub enum OrderError {
     /// The instruction data could not be parsed.
     #[error("Invalid instruction")]
     InvalidInstruction,
+    /// A plain-SOL payout is below the rent-exempt minimum for an owner holding no lamports.
+    #[error("Payout below rent-exempt minimum for an empty owner")]
+    PayoutBelowRent,
+    /// The per-tranche minimum output is zero.
+    #[error("Minimum output must be above zero")]
+    ZeroMinimum,
 }
 
 impl From<OrderError> for ProgramError {

@@ -14,9 +14,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { PublicKey } from "@solana/web3.js";
 import { useWallet } from "@/components/WalletContext";
+import { useFeature } from "@/components/Features";
 import { useActiveChain } from "@/lib/chains/store";
-import { PairGlyphs } from "@/components/PairGlyphs";
+import { PairIcon } from "@/components/TokenIcon";
 import { fmtRaw, fmtPct } from "@/lib/format";
+import { cleanAmountInput } from "@/lib/swapView.mjs";
 import { toTxStatus } from "@/lib/txerror";
 import { explorerUrl } from "@/lib/explorer";
 import {
@@ -25,9 +27,11 @@ import {
   farmPool, rewardDecimalsOf, LP_DECIMALS, REWARD_SYMBOL,
   type FarmState, type UserStakeState, type Lane,
 } from "@/lib/farm";
+import { readErrorText } from "@/lib/rpcRead.mjs";
+import { OutIcon } from "@/components/Icons";
 
 type ActiveLane = Lane;
-type Status = { kind: "ok" | "err" | "pending" | "cancelled"; msg: string; txHash?: string } | null;
+type Status = { kind: "ok" | "err" | "pending" | "cancelled" | "confirming"; msg: string; txHash?: string } | null;
 type Stats = { emissionPerDay: bigint; totalStaked: bigint; aprPct: number | null };
 
 
@@ -42,6 +46,7 @@ function parseHuman(s: string, dec: number): bigint | null {
 }
 
 export default function FarmsScreen() {
+  const liquidityOn = useFeature("liquidity");
   const wallet = useWallet();
   const { chain } = useActiveChain();
   // Farm-config-derived display metadata for the active chain (falls back while
@@ -58,7 +63,10 @@ export default function FarmsScreen() {
 
   const [farm, setFarm] = useState<FarmState | null>(null);
   const [stake, setStake] = useState<UserStakeState | null>(null);
-  const [lpBal, setLpBal] = useState<bigint>(0n);
+  // null = not read (yet, or the last read failed). Never shown as zero.
+  const [lpBal, setLpBal] = useState<bigint | null>(null);
+  // True once this wallet's stake was read. A failed read must not look like "nothing staked".
+  const [stakeKnown, setStakeKnown] = useState(false);
   const [nowTs, setNowTs] = useState<bigint>(BigInt(Math.floor(Date.now() / 1000)));
 
   const [stakeAmt, setStakeAmt] = useState("");
@@ -67,28 +75,49 @@ export default function FarmsScreen() {
   const busy = status?.kind === "pending";
 
   // Live farm state (accumulator, total staked, emission).
+  // A failed read keeps the last good state and says so; the next good read clears it.
+  const [farmReadErr, setFarmReadErr] = useState<string | null>(null);
+  const [userReadErr, setUserReadErr] = useState<string | null>(null);
   const loadFarm = useCallback(async () => {
-    if (!chain || !hasFarm) { setFarm(null); return; }
-    setFarm(await readFarm(chain));
+    if (!chain || !hasFarm) { setFarm(null); setFarmReadErr(null); return; }
+    try {
+      setFarm(await readFarm(chain));
+      setFarmReadErr(null);
+    } catch (e) {
+      setFarmReadErr(readErrorText(e, "The farm"));
+    }
   }, [chain, hasFarm]);
 
   // Per-wallet state: staked position + stakeable LP balance.
   const loadUser = useCallback(async () => {
     if (!chain || !hasFarm || !activeLane || !address) {
       setStake(null);
-      setLpBal(0n);
+      setLpBal(null);
+      setStakeKnown(false);
+      setUserReadErr(null);
       return;
     }
     let authority: PublicKey | null = null;
     try { authority = authorityFor(chain, activeLane, address); } catch { authority = null; }
     if (!authority) return;
-    const [u, bal] = await Promise.all([readUserStake(chain, authority), stakeableLp(chain, activeLane, address)]);
-    setStake(u);
-    setLpBal(bal);
+    try {
+      const [u, bal] = await Promise.all([readUserStake(chain, authority), stakeableLp(chain, activeLane, address)]);
+      setStake(u);
+      setLpBal(bal);
+      setStakeKnown(true);
+      setUserReadErr(null);
+    } catch (e) {
+      // Not "you have nothing staked": show the numbers as unknown and say the read failed.
+      setStake(null);
+      setLpBal(null);
+      setStakeKnown(false);
+      setUserReadErr(readErrorText(e, "Your stake"));
+    }
   }, [chain, hasFarm, activeLane, address]);
 
   useEffect(() => { loadFarm(); }, [loadFarm]);
-  useEffect(() => { loadUser(); }, [loadUser]);
+  // A new wallet, lane or chain: drop the last wallet's numbers before reading.
+  useEffect(() => { setStake(null); setLpBal(null); setStakeKnown(false); loadUser(); }, [loadUser]);
 
   // Re-read farm state periodically; tick a local clock every second so pending
   // rewards visibly accrue between reads.
@@ -97,6 +126,13 @@ export default function FarmsScreen() {
     const tick = setInterval(() => setNowTs(BigInt(Math.floor(Date.now() / 1000))), 1000);
     return () => { clearInterval(poll); clearInterval(tick); };
   }, [loadFarm]);
+  // The wallet's stake is read again only after a failed read.
+  const [userRetry, setUserRetry] = useState(0);
+  useEffect(() => {
+    if (!userReadErr) return;
+    const t = setTimeout(() => { loadUser(); setUserRetry((n) => n + 1); }, 15_000);
+    return () => clearTimeout(t);
+  }, [userReadErr, userRetry, loadUser]);
 
   const stats = useMemo<Stats | null>(() => (farm ? farmStats(farm, REWARD_DECIMALS) : null), [farm, REWARD_DECIMALS]);
   const staked = stake?.amount ?? 0n;
@@ -119,8 +155,9 @@ export default function FarmsScreen() {
       setStakeAmt("");
       await refresh();
     } catch (e: unknown) {
-      const { cancelled, message } = toTxStatus(e);
-      setStatus({ kind: cancelled ? "cancelled" : "err", msg: message });
+      const t = toTxStatus(e);
+      if (t.confirming) { setStatus({ kind: "confirming", msg: t.message, txHash: t.confirming.txHash }); return; }
+      setStatus({ kind: t.cancelled ? "cancelled" : "err", msg: t.message });
     }
   }
 
@@ -134,8 +171,9 @@ export default function FarmsScreen() {
       setUnstakeAmt("");
       await refresh();
     } catch (e: unknown) {
-      const { cancelled, message } = toTxStatus(e);
-      setStatus({ kind: cancelled ? "cancelled" : "err", msg: message });
+      const t = toTxStatus(e);
+      if (t.confirming) { setStatus({ kind: "confirming", msg: t.message, txHash: t.confirming.txHash }); return; }
+      setStatus({ kind: t.cancelled ? "cancelled" : "err", msg: t.message });
     }
   }
 
@@ -147,8 +185,9 @@ export default function FarmsScreen() {
       setStatus({ kind: "ok", msg: `Claimed ${REWARD_SYMBOL} rewards`, txHash: tx });
       await refresh();
     } catch (e: unknown) {
-      const { cancelled, message } = toTxStatus(e);
-      setStatus({ kind: cancelled ? "cancelled" : "err", msg: message });
+      const t = toTxStatus(e);
+      if (t.confirming) { setStatus({ kind: "confirming", msg: t.message, txHash: t.confirming.txHash }); return; }
+      setStatus({ kind: t.cancelled ? "cancelled" : "err", msg: t.message });
     }
   }
 
@@ -161,12 +200,17 @@ export default function FarmsScreen() {
     <div className="wrap page">
       <div className="sc-head">
         <div>
-          <div className="eyebrow">Liquidity mining</div>
           <h2>Farms</h2>
           <div className="sc-sub">{summary}</div>
         </div>
-        <Link className="btn ghost" href="/pools/30">+ Get LP to stake</Link>
+        {liquidityOn && <Link className="btn ghost" href="/pools/30">+ Get LP to stake</Link>}
       </div>
+
+      {(farmReadErr || userReadErr) && (
+        <div className="note err" data-testid="farm-read-err" style={{ marginBottom: 12, maxWidth: 760 }}>
+          {userReadErr ?? farmReadErr}
+        </div>
+      )}
 
       <div className="farm-list">
         <FarmCard
@@ -176,6 +220,7 @@ export default function FarmsScreen() {
           tier={TIER}
           rewardDecimals={REWARD_DECIMALS}
           staked={staked}
+          stakeKnown={stakeKnown}
           pending={pending}
           lpBal={lpBal}
           noWallet={noWallet}
@@ -187,17 +232,17 @@ export default function FarmsScreen() {
           onStake={doStake}
           onUnstake={doUnstake}
           onClaim={doClaim}
-          setMaxStake={() => setStakeAmt(fmtRaw(lpBal, LP_DECIMALS, 6))}
+          setMaxStake={() => { if (lpBal !== null) setStakeAmt(fmtRaw(lpBal, LP_DECIMALS, 6)); }}
           setMaxUnstake={() => setUnstakeAmt(fmtRaw(staked, LP_DECIMALS, 6))}
         />
       </div>
 
       {status && status.kind !== "pending" && (
         <div className={`note ${status.kind}`} data-testid="farm-status" style={{ marginTop: 16, maxWidth: 760 }}>
-          {status.kind === "ok" && status.txHash ? (
+          {(status.kind === "ok" || status.kind === "confirming") && status.txHash ? (
             <>
               {status.msg} ·{" "}
-              <a data-testid="farm-tx-link" href={chain ? explorerUrl(status.txHash, chain) : "#"} target="_blank" rel="noopener noreferrer">view tx ↗</a>
+              <a data-testid="farm-tx-link" href={chain ? explorerUrl(status.txHash, chain) : "#"} target="_blank" rel="noopener noreferrer">view tx<OutIcon size={12} className="lnk-ico" /></a>
             </>
           ) : (
             status.msg
@@ -207,9 +252,7 @@ export default function FarmsScreen() {
 
       <div className="provenance" style={{ marginTop: 18 }}>
         <b>How it works.</b> Stake your <span className="live">{SYM_A} / {SYM_B} {TIER}</span> LP token to earn{" "}
-        {REWARD_SYMBOL} emitted every second, split across all stakers in proportion to stake. Rewards accrue live;
-        claim mints {REWARD_SYMBOL} to your wallet. Unstake returns your LP any time. The same farm serves both
-        wallets. An EVM position and a Solana position earn from the same pool.
+        {REWARD_SYMBOL} emitted every second, split across all stakers in proportion to stake. Claim mints {REWARD_SYMBOL} to your wallet. Unstake returns your LP any time.
       </div>
     </div>
   );
@@ -222,8 +265,9 @@ interface CardProps {
   tier: string;
   rewardDecimals: number;
   staked: bigint;
+  stakeKnown: boolean;
   pending: bigint;
-  lpBal: bigint;
+  lpBal: bigint | null;
   noWallet: boolean;
   busy: boolean;
   stakeAmt: string;
@@ -238,20 +282,22 @@ interface CardProps {
 }
 
 function FarmCard(p: CardProps) {
+  const liquidityOn = useFeature("liquidity");
   const { symA: SYM_A, symB: SYM_B, tier: TIER, rewardDecimals: REWARD_DECIMALS } = p;
   const hasStake = p.staked > 0n;
   const canClaim = !p.noWallet && !p.busy && p.pending > 0n;
   // Stake gates on the wallet's REAL LP balance — staking what you don't hold
   // used to reach the chain and die with a raw account error (live report).
   const stakeRaw = parseHuman(p.stakeAmt, LP_DECIMALS) ?? 0n;
-  const noLp = !p.noWallet && p.lpBal === 0n;
-  const overBal = !p.noWallet && stakeRaw > p.lpBal;
+  const lpKnown = p.lpBal !== null;
+  const noLp = !p.noWallet && lpKnown && p.lpBal === 0n;
+  const overBal = !p.noWallet && lpKnown && stakeRaw > p.lpBal!;
   return (
     <div className="card farm-row" data-testid="farm-card">
       {/* Identity + headline APR */}
       <div className="farm-row-head">
         <div className="pair">
-          <PairGlyphs a={SYM_A} b={SYM_B} />
+          <PairIcon a={{ symbol: SYM_A }} b={{ symbol: SYM_B }} />
           <div>
             <b style={{ fontSize: 16 }}>{SYM_A} / {SYM_B}</b>
             <div style={{ fontSize: 11.5, color: "var(--faint)", marginTop: 3 }}>
@@ -269,8 +315,8 @@ function FarmCard(p: CardProps) {
       <div className="farm-metrics">
         <div><span className="k">Total staked</span><span className="v">{p.stats ? `${fmtRaw(p.stats.totalStaked, LP_DECIMALS)} LP` : "—"}</span></div>
         <div><span className="k">Emission</span><span className="v">{p.stats ? `${fmtRaw(p.stats.emissionPerDay, REWARD_DECIMALS)} ${REWARD_SYMBOL}/day` : "—"}</span></div>
-        <div><span className="k">Your staked</span><span className="v" data-testid="farm-staked">{fmtRaw(p.staked, LP_DECIMALS)} LP</span></div>
-        <div><span className="k">Pending</span><span className="v up" data-testid="farm-pending">{fmtRaw(p.pending, REWARD_DECIMALS)} {REWARD_SYMBOL}</span></div>
+        <div><span className="k">Your staked</span><span className="v" data-testid="farm-staked">{p.stakeKnown || p.noWallet ? `${fmtRaw(p.staked, LP_DECIMALS)} LP` : "—"}</span></div>
+        <div><span className="k">Pending</span><span className="v up" data-testid="farm-pending">{p.stakeKnown || p.noWallet ? `${fmtRaw(p.pending, REWARD_DECIMALS)} ${REWARD_SYMBOL}` : "—"}</span></div>
       </div>
 
       {/* Stake + unstake side by side; both used, both visible. */}
@@ -279,23 +325,23 @@ function FarmCard(p: CardProps) {
           <div className="rowhead">
             <span className="side">Stake LP</span>
             <span>
-              {!p.noWallet && <span className="bal" data-testid="farm-lp-available" style={{ marginRight: 8 }}>avail {fmtRaw(p.lpBal, LP_DECIMALS)} LP</span>}
-              <button className="chip" data-testid="farm-stake-max" onClick={p.setMaxStake} disabled={p.noWallet}>max</button>
+              {!p.noWallet && <span className="bal" data-testid="farm-lp-available" style={{ marginRight: 8 }}>{lpKnown ? `avail ${fmtRaw(p.lpBal!, LP_DECIMALS)} LP` : "balance could not be read"}</span>}
+              <button className="chip" data-testid="farm-stake-max" onClick={p.setMaxStake} disabled={p.noWallet || !lpKnown}>max</button>
             </span>
           </div>
           <div className="tokenrow">
             <div className="mid">
-              <input className="amt" data-testid="farm-stake-input" inputMode="decimal" placeholder="0.0" value={p.stakeAmt} onChange={(e) => p.setStakeAmt(e.target.value.replace(/[^0-9.]/g, ""))} />
-              <span className="tselect"><span className="tglyph" style={{ background: "linear-gradient(135deg,#6E5A78,#A692AE)" }}>LP</span>LP</span>
+              <input className="amt" data-testid="farm-stake-input" inputMode="decimal" placeholder="0.0" value={p.stakeAmt} onChange={(e) => p.setStakeAmt(cleanAmountInput(p.stakeAmt, e.target.value, LP_DECIMALS))} />
+              <span className="tselect"><PairIcon a={{ symbol: SYM_A }} b={{ symbol: SYM_B }} size={24} />LP</span>
             </div>
           </div>
           {noLp && (
             <div className="note" data-testid="farm-lp-note" style={{ marginTop: 10 }}>
-              This wallet doesn&apos;t hold {SYM_A}/{SYM_B} {TIER} LP yet. <Link href="/pools/30" style={{ color: "var(--bridge)" }}>Add liquidity</Link> first, then stake it here.
+              This wallet doesn&apos;t hold {SYM_A}/{SYM_B} {TIER} LP yet. {liquidityOn && <><Link href="/pools/30" style={{ color: "var(--bridge)" }}>Add liquidity</Link> first, then stake it here.</>}
             </div>
           )}
-          <button className="btn block" data-testid="farm-stake-btn" style={{ marginTop: 12 }} onClick={p.onStake} disabled={p.noWallet || p.busy || !p.stakeAmt || noLp || overBal}>
-            {p.noWallet ? "Connect wallet" : p.busy ? "Working…" : noLp ? "No LP to stake" : overBal ? `Not enough LP (you hold ${fmtRaw(p.lpBal, LP_DECIMALS)})` : "Stake"}
+          <button className="btn block" data-testid="farm-stake-btn" style={{ marginTop: 12 }} onClick={p.onStake} disabled={p.noWallet || p.busy || !p.stakeAmt || !lpKnown || noLp || overBal}>
+            {p.noWallet ? "Connect wallet" : p.busy ? "Working…" : noLp ? "No LP to stake" : overBal ? `Not enough LP (you hold ${fmtRaw(p.lpBal!, LP_DECIMALS)})` : "Stake"}
           </button>
         </div>
 
@@ -306,8 +352,8 @@ function FarmCard(p: CardProps) {
           </div>
           <div className="tokenrow">
             <div className="mid">
-              <input className="amt" data-testid="farm-unstake-input" inputMode="decimal" placeholder="0.0" value={p.unstakeAmt} onChange={(e) => p.setUnstakeAmt(e.target.value.replace(/[^0-9.]/g, ""))} />
-              <span className="tselect"><span className="tglyph" style={{ background: "linear-gradient(135deg,#6E5A78,#A692AE)" }}>LP</span>LP</span>
+              <input className="amt" data-testid="farm-unstake-input" inputMode="decimal" placeholder="0.0" value={p.unstakeAmt} onChange={(e) => p.setUnstakeAmt(cleanAmountInput(p.unstakeAmt, e.target.value, LP_DECIMALS))} />
+              <span className="tselect"><PairIcon a={{ symbol: SYM_A }} b={{ symbol: SYM_B }} size={24} />LP</span>
             </div>
           </div>
           <button className="btn block ghost" data-testid="farm-unstake-btn" style={{ marginTop: 12 }} onClick={p.onUnstake} disabled={p.noWallet || p.busy || !hasStake || !p.unstakeAmt}>

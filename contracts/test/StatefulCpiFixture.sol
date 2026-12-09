@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-Rome-Protocol
 pragma solidity 0.8.24;
 
 /// Etch-only cheatcode surface — separate from PauseFixture's IVmPause (which

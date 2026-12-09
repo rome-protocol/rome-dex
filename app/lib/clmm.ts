@@ -1,25 +1,38 @@
 "use client";
 
-// CLMM config + on-chain reads for the app. Pool accounts come from the active
-// chain's clmm config (ALL pools — the /clmm picker selects one; pools[0] is
-// the default) plus device-local created/found pools resolved on demand.
-// Reads decode with the shared clmm-quote mirror.
+// CLMM config + pool reads for the app. Pool accounts come from the active chain's clmm config (ALL pools — the /clmm
+// picker selects one; pools[0] is the default) plus device-local created/found pools resolved on demand.
+// A configured pool's state and vault amounts are read from the site (/api/clmm, the indexer's snapshot); only a device
+// pool, which the indexer does not know, is read from the chain through /rpc.
 
 import { Connection, PublicKey } from "@solana/web3.js";
 import type { ChainConfig } from "./chains/types";
 import type { MyPool } from "./myPools";
 import { tickArrayPdaFor } from "./clmm-create";
+import { RpcReadError, AccountMissingError } from "./rpcRead.mjs";
 import {
-  decodePool, decodeTickArray, sqrtPriceToPrice, tickToPrice, tickArrayStartIndex,
-  TICK_ARRAY_SIZE, type ClmmPool, type TickArrayView,
+  decodePool, sqrtPriceToPrice, tickToPrice, TICK_ARRAY_SIZE, type ClmmPool,
 } from "./clmm-quote";
+import { parseClmmAnswer } from "./clmmAnswer.mjs";
 
-/** Flattened CLMM config for ONE pool (program/router + the pool's fields). */
+// A read that fails on the network is NOT "the account does not exist": the two
+// throw different errors (RpcReadError vs AccountMissingError) so the screen can
+// say which. The raw network error is dropped (it can carry the RPC address).
+async function readAccount(conn: Connection, pk: PublicKey, what: string) {
+  let info;
+  try { info = await conn.getAccountInfo(pk); } catch { throw new RpcReadError(""); }
+  if (!info) throw new AccountMissingError(what);
+  return info;
+}
+async function readAccounts(conn: Connection, pks: PublicKey[]) {
+  try { return await conn.getMultipleAccountsInfo(pks); } catch { throw new RpcReadError(""); }
+}
+
+/** Flattened CLMM config for ONE pool (program + the pool's fields). */
 export function clmmConfig(chain: ChainConfig) {
   if (!chain.clmm) return null;
   return {
     program: chain.clmm.program,
-    router: chain.clmm.router,
     ...chain.clmm.pools[0],
   };
 }
@@ -29,8 +42,8 @@ export type ClmmConfigFlat = NonNullable<ReturnType<typeof clmmConfig>>;
 /** ALL of the chain's config pools, flattened (picker order = config order). */
 export function clmmPools(chain: ChainConfig): ClmmConfigFlat[] {
   if (!chain.clmm) return [];
-  const { program, router } = chain.clmm;
-  return chain.clmm.pools.map((p) => ({ program, router, ...p }));
+  const { program } = chain.clmm;
+  return chain.clmm.pools.map((p) => ({ program, ...p }));
 }
 
 /** Resolve a device-local created/found CLMM pool (myPools entry) into the same
@@ -42,19 +55,17 @@ export async function resolveDevicePool(chain: ChainConfig, entry: MyPool): Prom
   const conn = new Connection(chain.solanaRpc, "confirmed");
   const program = new PublicKey(entry.program);
   const poolPk = new PublicKey(entry.pool);
-  const info = await conn.getAccountInfo(poolPk);
-  if (!info) throw new Error("pool not found on-chain");
+  const info = await readAccount(conn, poolPk, "This pool");
   const pool = decodePool(info.data);
   const span = TICK_ARRAY_SIZE * pool.tickSpacing;
   const center = Math.floor(pool.currentTick / span) * span;
   const starts = [center - 2 * span, center - span, center, center + span, center + 2 * span];
   const pdas = starts.map((s) => tickArrayPdaFor(program, poolPk, s)[0]);
-  const infos = await conn.getMultipleAccountsInfo(pdas);
+  const infos = await readAccounts(conn, pdas);
   const tickArrays: Record<string, string> = {};
   infos.forEach((ai, i) => { if (ai) tickArrays[String(starts[i])] = pdas[i].toBase58(); });
   return {
     program: entry.program,
-    router: chain.clmm?.router ?? "",
     pool: entry.pool,
     mint0: entry.mintA, mint1: entry.mintB,
     vault0: entry.vaultA, vault1: entry.vaultB,
@@ -71,28 +82,59 @@ export interface ClmmPoolState extends ClmmPool {
   price: number;
 }
 
-/** Read + decode the live pool account. Throws if the pool isn't found. */
+/** The site's answer for the chain's configured pools. RpcReadError when it could not be read (503 when its data is stale). */
+async function fetchConfiguredPools(chain: ChainConfig) {
+  let status = 0;
+  let body: unknown = null;
+  try {
+    const res = await fetch(`/api/clmm?chain=${encodeURIComponent(chain.chainId)}`, { cache: "no-store" });
+    status = res.status;
+    body = await res.json().catch(() => null);
+  } catch {
+    throw new RpcReadError("");
+  }
+  const a = parseClmmAnswer(status, body);
+  if (!a.ok) throw new RpcReadError("");
+  return a.pools;
+}
+
+const isConfigured = (chain: ChainConfig, cfg: ClmmConfigFlat) => !!chain.clmm?.pools.some((p) => p.pool === cfg.pool);
+
+/** A configured pool's snapshot entry, with its state present. */
+async function configuredEntry(chain: ChainConfig, cfg: ClmmConfigFlat) {
+  const entry = (await fetchConfiguredPools(chain)).find((p) => p.pool === cfg.pool);
+  if (!entry) throw new RpcReadError("");
+  if (!entry.state) throw new AccountMissingError("This pool");
+  return { state: entry.state, tickArrays: entry.tickArrays ?? [] };
+}
+
+/** Read the live pool. A configured pool comes from the site's snapshot, a device pool from the chain. Throws
+ *  AccountMissingError when the pool is not there, RpcReadError when it could not be read. */
 export async function fetchClmmPool(chain: ChainConfig, cfgIn?: ClmmConfigFlat): Promise<ClmmPoolState> {
   const cfg = cfgIn ?? clmmConfig(chain);
   if (!cfg) throw new Error("no clmm on this chain");
-  const conn = new Connection(chain.solanaRpc, "confirmed");
-  const info = await conn.getAccountInfo(new PublicKey(cfg.pool));
-  if (!info) throw new Error("CLMM pool not found");
-  const pool = decodePool(info.data);
+  let pool: ClmmPool;
+  if (isConfigured(chain, cfg)) {
+    pool = (await configuredEntry(chain, cfg)).state;
+  } else {
+    const conn = new Connection(chain.solanaRpc, "confirmed");
+    pool = decodePool((await readAccount(conn, new PublicKey(cfg.pool), "This pool")).data);
+  }
   return { ...pool, price: sqrtPriceToPrice(pool.sqrtPrice, cfg.decimals0, cfg.decimals1) };
 }
 
-/** Read the tick-array window (walk order) for a swap direction from live state. */
-export async function fetchTickArrays(chain: ChainConfig, currentTick: number, zeroForOne: boolean, cfgIn?: ClmmConfigFlat): Promise<TickArrayView[]> {
-  const cfg = cfgIn ?? clmmConfig(chain);
-  if (!cfg) throw new Error("no clmm on this chain");
-  const conn = new Connection(chain.solanaRpc, "confirmed");
-  const span = 88 * cfg.tickSpacing;
-  const start = Math.floor(currentTick / span) * span;
-  const seq = zeroForOne ? [start, start - span] : [start, start + span];
-  const keys = seq.map((s) => cfg.tickArrays[String(s)]).filter(Boolean).map((k) => new PublicKey(k));
-  const infos = await conn.getMultipleAccountsInfo(keys);
-  return infos.filter(Boolean).map((info) => decodeTickArray(info!.data));
+/** A configured pool with its tick arrays, both from ONE snapshot (one slot), so the pool's fee growth and a band's edge
+ *  ticks never come from different moments. Null for a device pool, which the site does not know. */
+export async function fetchConfiguredPoolWithTicks(chain: ChainConfig, cfg: ClmmConfigFlat) {
+  if (!isConfigured(chain, cfg)) return null;
+  const { state, tickArrays } = await configuredEntry(chain, cfg);
+  return { pool: { ...state, price: sqrtPriceToPrice(state.sqrtPrice, cfg.decimals0, cfg.decimals1) } as ClmmPoolState, tickArrays };
+}
+
+/** Both vault amounts of every configured pool, by pool address (null: that vault could not be read). */
+export async function fetchClmmVaults(chain: ChainConfig): Promise<Map<string, { vault0: bigint | null; vault1: bigint | null }>> {
+  const pools = await fetchConfiguredPools(chain);
+  return new Map(pools.map((p) => [p.pool, { vault0: p.vault0, vault1: p.vault1 }]));
 }
 
 /** The pool's providable price window (from ITS tick arrays — each pool's
@@ -101,6 +143,7 @@ export function poolBandPrices(chain: ChainConfig, cfgIn?: ClmmConfigFlat): { lo
   const cfg = cfgIn ?? clmmConfig(chain);
   if (!cfg) throw new Error("no clmm on this chain");
   const starts = Object.keys(cfg.tickArrays).map(Number);
+  if (starts.length === 0) return { lower: 0, upper: 0 }; // a pool with no price-range account yet has no providable band
   const span = 88 * cfg.tickSpacing;
   return {
     lower: tickToPrice(Math.min(...starts), cfg.decimals0, cfg.decimals1),

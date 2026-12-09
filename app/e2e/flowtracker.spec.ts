@@ -1,18 +1,19 @@
 /**
  * flowtracker.spec.ts — the swap-journey strip as a truthful look-ahead + live
- * tracker (left column of the Swap screen).
+ * tracker (inline in the swap card, once there is a quote).
  *
  * The strip must show the user what WILL happen for THEIR wallet state before
- * they trade (including the one-time approval prompt a fresh EVM wallet gets),
+ * they trade (including the account-setup prompt a fresh EVM wallet gets),
  * track each step as it actually happens during execution, and land the
  * transaction hash in the strip on success. No dev telemetry anywhere.
  *
  * Wallet + chain are fully mocked: the injected EVM provider auto-approves and
  * returns a fixed tx hash; the Solana RPC intercept answers getAccountInfo
- * with "no account" (fresh wallet → approval genuinely needed) and token
+ * with "no account" (fresh wallet → account setup genuinely needed) and token
  * balances with a large amount. Quotes stay live via same-origin /api.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
+import { connectWallet, mockEvmRpc } from "./helpers";
 
 const MOCK_HASH = "0x" + "ab".repeat(32);
 
@@ -58,7 +59,8 @@ const ETH_FULL_SCRIPT = `
 // Method-aware Solana RPC mock: fresh wallet (no token accounts exist) with a
 // healthy balance read wherever a balance is asked for.
 async function mockFreshSolana(page: import("@playwright/test").Page) {
-  await page.route(/api\.devnet\.solana\.com/, (route) => {
+  await mockEvmRpc(page);
+  await page.route((url) => url.pathname === "/rpc", (route) => {
     const bodyText = route.request().postData() ?? "{}";
     const parsed = JSON.parse(bodyText);
     const reqs = Array.isArray(parsed) ? parsed : [parsed];
@@ -67,6 +69,8 @@ async function mockFreshSolana(page: import("@playwright/test").Page) {
         return { jsonrpc: "2.0", id: r.id, result: { context: { slot: 1 }, value: { amount: "100000000000000", decimals: 6, uiAmount: 100000000, uiAmountString: "100000000" } } };
       if (r.method === "getAccountInfo")
         return { jsonrpc: "2.0", id: r.id, result: { context: { slot: 1 }, value: null } };
+      if (r.method === "getMultipleAccounts")
+        return { jsonrpc: "2.0", id: r.id, result: { context: { slot: 1 }, value: ((r as unknown as { params: string[][] }).params[0] ?? []).map(() => null) } };
       if (r.method === "getLatestBlockhash")
         return { jsonrpc: "2.0", id: r.id, result: { context: { slot: 1 }, value: { blockhash: "9bZkc5Cs1jGgW2KWjuDkC2gDDF3bBv9pJt3pmqjYSMAD", lastValidBlockHeight: 1000 } } };
       return { jsonrpc: "2.0", id: r.id, result: null };
@@ -76,35 +80,31 @@ async function mockFreshSolana(page: import("@playwright/test").Page) {
   });
 }
 
-test.describe("Swap journey strip — look-ahead (no wallet)", () => {
-  test("shows a generic 3-step journey and no live states", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.getByTestId("swap-panel")).toBeVisible();
-    // The generic journey renders as plan steps (no wallet → no personalization).
-    await expect(page.locator(".leg-strip .leg")).toHaveCount(3);
-    await expect(page.getByTestId("flow-tx-link")).toHaveCount(0);
-  });
-});
+// No wallet, no amount → no journey at all: the card stands alone. The strip appears inside the card only with a live plan; that
+// is covered by the connected-wallet cases below.
 
 test.describe("Swap journey strip — truthful look-ahead (fresh EVM wallet)", () => {
   // Each test navigates itself: init scripts must ALL be registered before the
   // page loads (the rejection test layers an extra one on top).
   const arrive = async (page: import("@playwright/test").Page) => {
     await page.goto("/");
-    await page.getByTestId("wallet-pill-evm").click();
+    await connectWallet(page, "evm");
   };
   test.beforeEach(async ({ page }) => {
     await mockFreshSolana(page);
     await page.addInitScript(ETH_FULL_SCRIPT);
   });
 
-  test("with an amount, the plan includes the one-time approval step (fresh wallet truly needs it)", async ({ page }) => {
+  test("with an amount, the plan includes the account-setup step (fresh wallet truly needs it)", async ({ page }) => {
     await arrive(page);
     await page.getByTestId("swap-input").fill("1");
     await expect(page.getByTestId("quote-breakdown")).toBeVisible({ timeout: 15_000 });
-    // Preflight reads the real (mocked) chain: no delegate → approval WILL happen.
-    await expect(page.getByTestId("flow-step-approve")).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByTestId("flow-step-approve")).toContainText(/one-?time/i);
+    // Preflight reads the real (mocked) chain: no output token account → the setup WILL happen.
+    // Look-ahead is one honest line by default; the step list opens on request.
+    await expect(page.getByTestId("flow-hint")).toContainText(/two wallet prompts/i, { timeout: 15_000 });
+    await page.getByTestId("flow-details-toggle").click();
+    await expect(page.getByTestId("flow-step-prepare")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("flow-step-prepare")).toContainText(/prepare your account/i);
     // The swap-confirmation and receive steps are always in the plan.
     await expect(page.getByTestId("flow-step-confirm")).toBeVisible();
     await expect(page.getByTestId("flow-step-receive")).toBeVisible();
@@ -128,6 +128,24 @@ test.describe("Swap journey strip — truthful look-ahead (fresh EVM wallet)", (
     await expect(page.locator('[data-flow-state="todo"]')).toHaveCount(0);
   });
 
+  test("a failed cost estimate is shown as an error and nothing is sent", async ({ page }) => {
+    // Registered after beforeEach's mock; routes added later win.
+    await mockEvmRpc(page, { estimate: "fail" });
+    await arrive(page);
+    await page.getByTestId("swap-input").fill("1");
+    await expect(page.getByTestId("swap-btn")).toBeEnabled({ timeout: 15_000 });
+    await page.getByTestId("swap-btn").click();
+    await page.getByTestId("confirm-swap-btn").click();
+
+    // The cost of every transaction is estimated BEFORE the first wallet prompt (swapPrecheck): the swap stops
+    // there, the strip is left as planned, and the status says why.
+    await expect(page.getByTestId("swap-status")).toContainText(/nothing was sent/i, { timeout: 30_000 });
+    await expect(page.getByTestId("swap-status")).toContainText(/pool is paused/i);
+    await expect(page.getByTestId("flow-failed")).toHaveCount(0);
+    // The wallet never saw a send.
+    expect(await page.evaluate(() => (window as unknown as { __sentTxs: unknown[] }).__sentTxs.length)).toBe(0);
+  });
+
   test("a rejected wallet prompt marks the flow failed and says nothing moved", async ({ page }) => {
     // Every sendTransaction rejects like a user pressing Cancel. Registered
     // BEFORE navigation so it wraps the base mock.
@@ -147,7 +165,42 @@ test.describe("Swap journey strip — truthful look-ahead (fresh EVM wallet)", (
     await page.getByTestId("confirm-swap-btn").click();
 
     await expect(page.getByTestId("flow-failed")).toBeVisible({ timeout: 30_000 });
-    await expect(page.locator(".leg-strip.card")).toContainText(/nothing moved/i);
+    await expect(page.locator(".leg-strip")).toContainText(/nothing moved/i);
     await expect(page.getByTestId("flow-tx-link")).toHaveCount(0);
+  });
+  test("a send the chain ran and rejected (receipt status 0) ends as failed, never confirmed or still confirming", async ({ page }) => {
+    await arrive(page);
+    await mockEvmRpc(page, { receipt: "failed" });
+    await page.getByTestId("swap-input").fill("1");
+    await expect(page.getByTestId("swap-btn")).toBeEnabled({ timeout: 15_000 });
+    await page.getByTestId("swap-btn").click();
+    await page.getByTestId("confirm-swap-btn").click();
+
+    await expect(page.getByTestId("flow-failed")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("flow-confirming")).toHaveCount(0);
+    await expect(page.getByTestId("flow-done")).toHaveCount(0);
+  });
+  test("a send that never confirms ends as still confirming, with the transaction link", async ({ page }) => {
+    // A fake clock lets the test jump past the 60 s wait instead of sitting through it.
+    await page.clock.install();
+    await arrive(page);
+    // The wallet accepts every send, but the chain's own RPC never shows a receipt
+    // (registered after arrive, so it wins over the default mock).
+    await mockEvmRpc(page, { receipt: "none" });
+    await page.getByTestId("swap-input").fill("1");
+    await expect(page.getByTestId("swap-btn")).toBeEnabled({ timeout: 15_000 });
+    await page.getByTestId("swap-btn").click();
+    await page.getByTestId("confirm-swap-btn").click();
+
+    // Jump forward until the wait has started and run out (it starts once the wallet returns the hash).
+    await expect(async () => {
+      await page.clock.fastForward(61_000);
+      await expect(page.getByTestId("flow-confirming")).toBeVisible({ timeout: 500 });
+    }).toPass({ timeout: 30_000 });
+    await expect(page.getByTestId("swap-status")).toContainText(/still confirming/i);
+    await expect(page.getByTestId("flow-tx-link")).toHaveAttribute("href", new RegExp(MOCK_HASH.slice(2, 18)));
+    // Not a failure, and not a success.
+    await expect(page.getByTestId("flow-failed")).toHaveCount(0);
+    await expect(page.getByTestId("flow-done")).toHaveCount(0);
   });
 });

@@ -1,8 +1,8 @@
-//! CLMM errors.
+//! Program errors. Variant order is the on-chain error code.
 
 use {solana_program::program_error::ProgramError, thiserror::Error};
 
-/// Errors returned by the rome-dex CLMM.
+/// Errors returned by the CLMM program.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum ClmmError {
     /// A tick was outside `[MIN_TICK, MAX_TICK]`.
@@ -11,17 +11,16 @@ pub enum ClmmError {
     /// A sqrt-price was outside `[MIN_SQRT_PRICE, MAX_SQRT_PRICE]`.
     #[error("Sqrt price out of bounds")]
     SqrtPriceOutOfBounds,
-    /// Arithmetic overflowed / underflowed.
+    /// Arithmetic overflowed or underflowed.
     #[error("Math overflow")]
     MathOverflow,
-    /// Liquidity was zero where a positive value is required.
+    /// Liquidity or the swap amount was zero where a positive value is required.
     #[error("Zero liquidity")]
     ZeroLiquidity,
-    /// Invalid tick range (lower >= upper, or misaligned to spacing).
+    /// Tick range is empty or not aligned to the tick spacing.
     #[error("Invalid tick range")]
     InvalidTickRange,
-    /// The supplied tick arrays don't form a contiguous window covering the
-    /// swap (wrong order / gap / window exhausted before the amount filled).
+    /// A tick array with its bit set that the swap walk needs was not passed, or more than three or repeated arrays were passed.
     #[error("Invalid tick array sequence")]
     InvalidTickArraySequence,
     /// Instruction data failed to parse.
@@ -33,22 +32,22 @@ pub enum ClmmError {
     /// The account is not initialized.
     #[error("Uninitialized")]
     Uninitialized,
-    /// A derived address (PDA / ATA) didn't match the supplied account.
+    /// A PDA or ATA does not match the supplied account.
     #[error("Address mismatch")]
     AddressMismatch,
-    /// A token account doesn't match the state it must correspond to.
+    /// An account does not match the pool or position it must belong to.
     #[error("Invalid token account")]
     InvalidTokenAccount,
-    /// The token program isn't SPL Token (arbitrary-CPI guard).
+    /// The token program is not SPL Token.
     #[error("Incorrect token program")]
     IncorrectTokenProgram,
-    /// The signer isn't the owner the state names.
+    /// The signer is not the owner named in state.
     #[error("Unauthorized")]
     Unauthorized,
-    /// A realized amount violated the caller's slippage bound.
+    /// The realized amount violates the caller's slippage bound.
     #[error("Slippage exceeded")]
     SlippageExceeded,
-    /// Instruction parameters are out of the accepted domain.
+    /// Instruction parameters are outside the accepted domain.
     #[error("Invalid parameters")]
     InvalidParams,
 }

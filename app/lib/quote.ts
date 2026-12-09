@@ -30,11 +30,13 @@ function preTradingFeeAmount(
   const { tradeNum, tradeDen, ownerNum, ownerDen } = f;
   if (tradeNum === 0n || tradeDen === 0n) return preFeeAmount(post, ownerNum, ownerDen);
   if (ownerNum === 0n || ownerDen === 0n) return preFeeAmount(post, tradeNum, tradeDen);
-  return preFeeAmount(
+  const s = preFeeAmount(
     post,
     tradeNum * ownerDen + ownerNum * tradeDen,
     tradeDen * ownerDen,
   );
+  // Each fee is at least 1 (calcFee).
+  return s === 0n || s >= post + 2n ? s : post + 2n;
 }
 
 export interface ExactInResult {
@@ -71,6 +73,11 @@ export function quoteExactIn({
   const inLessFees = amountIn - tradeFee - ownerFee;
   const invariant = reserveIn * reserveOut;
   const newSrc = reserveIn + inLessFees;
+  // The program refuses (None) when the fees eat the whole input or when invariant < newSrc (checked_ceil_div's
+  // dust guard); the output is then nothing, never a fill.
+  if (inLessFees <= 0n || invariant < newSrc) {
+    return { amountOut: 0n, amountIn, tradeFee, ownerFee, feePaid: tradeFee + ownerFee, price: 0 };
+  }
   const newDst = ceilDiv(invariant, newSrc);
   const amountOut = reserveOut - newDst;
   const price = amountIn === 0n ? 0 : Number(amountOut) / Number(amountIn);
@@ -110,7 +117,7 @@ export function spotPrice({
   return Number(reserveOut) / Number(reserveIn);
 }
 
-// ---- fee-tier-aware best-price selection (Phase 3) — mirrors sdk/quote.mjs ----
+// ---- fee-tier-aware best-price selection — mirrors sdk/quote.mjs ----
 
 export type Fees = typeof POOL_FEES;
 

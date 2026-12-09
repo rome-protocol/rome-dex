@@ -1,12 +1,4 @@
 //! Order instruction processing.
-//!
-//! Trust model (adversary = a hostile keeper, since `Execute`/`CrankExpired` are
-//! permissionless): every account these paths touch is matched against the
-//! immutable `Order` state (escrow, output escrow, destination, pool), the CPI
-//! target is pinned to the one DEX program, the token program is pinned to SPL,
-//! and `remaining_in` is debited before the swap CPI. The keeper can only make a
-//! fill happen at or above the owner's (grossed-up) limit — it can never
-//! substitute accounts, a fake DEX, or a no-op token program to divert funds.
 
 use {
     crate::{
@@ -22,13 +14,19 @@ use {
         instruction::{AccountMeta, Instruction},
         program::{invoke, invoke_signed},
         program_error::ProgramError,
+        program_option::COption,
         program_pack::Pack,
         pubkey::Pubkey,
         rent::Rent,
-        system_instruction,
+        system_instruction, system_program,
         sysvar::Sysvar,
     },
 };
+
+use spl_token as spl;
+
+/// The associated token account program (derives the owner's wSOL account address).
+const ATA_PROGRAM_ID: Pubkey = solana_program::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
 /// Order instruction processor.
 pub struct Processor;
@@ -88,7 +86,7 @@ impl Processor {
         let owner_src_ai = next_account_info(it)?;
         let dst_ata_ai = next_account_info(it)?;
         let src_mint_ai = next_account_info(it)?;
-        let dst_mint_ai = next_account_info(it)?;
+        next_account_info(it)?; // dst_mint, unused
         let pool_ai = next_account_info(it)?;
         let payer_ai = next_account_info(it)?;
         let token_program_ai = next_account_info(it)?;
@@ -102,20 +100,15 @@ impl Processor {
             return Err(ProgramError::MissingRequiredSignature);
         }
 
-        // Parameter sanity.
         if amount_in_total == 0 || tranche_in == 0 || tranche_in > amount_in_total {
             return Err(OrderError::InvalidParams.into());
         }
         if keeper_fee_bps > crate::state::MAX_KEEPER_FEE_BPS {
             return Err(OrderError::FeeTooHigh.into());
         }
-        // A one-shot LIMIT order (interval == 0) MUST carry a price floor — a
-        // zero-floor limit is a keeper-timed market fill (MEV footgun). DCA
-        // (interval > 0) may set 0 for intentional market-tranche dollar-cost.
-        if interval_secs == 0 && min_out_per_tranche == 0 {
-            return Err(OrderError::InvalidParams.into());
+        if min_out_per_tranche == 0 {
+            return Err(OrderError::ZeroMinimum.into());
         }
-        // Bound the DCA interval well under the i64 cast in `dca_ready` (1 year).
         if interval_secs > crate::state::MAX_INTERVAL_SECS {
             return Err(OrderError::InvalidParams.into());
         }
@@ -124,7 +117,6 @@ impl Processor {
             return Err(OrderError::InvalidParams.into());
         }
 
-        // Derive + verify the order PDA, then create it.
         let seeds: &[&[u8]] = &[b"order", owner_ai.key.as_ref(), &nonce.to_le_bytes()];
         let (expected, expected_bump) = Pubkey::find_program_address(seeds, program_id);
         if expected != *order_ai.key || expected_bump != bump {
@@ -134,38 +126,19 @@ impl Processor {
             return Err(OrderError::AlreadyInitialized.into());
         }
 
-        // Only ONE escrow now (fee-from-input model): the input escrow, a token
-        // account owned by the order PDA holding the committed funds. The
-        // app/keeper creates it in-flow (create_ata_for_key on the EVM lane, an
-        // idempotent ATA ix on the Solana lane); the program validates, it does
-        // not trust. The owner's destination ATA is NOT required to exist here
-        // (deferred): the swap output lands in it only at Execute, and the keeper
-        // provisions it then — Execute re-validates its owner + mint.
         let in_esc = spl_token::state::Account::unpack(&input_escrow_ai.data.borrow())?;
         if in_esc.owner != *order_ai.key || in_esc.mint != *src_mint_ai.key {
             return Err(OrderError::InvalidTokenAccount.into());
         }
-        // dst_mint_ai is bound into the stored dst_ata's expected mint via the
-        // Execute-time check; here we only record the destination address.
-        let _ = dst_mint_ai;
-
-        // Create the order state account (PDA, program-owned).
-        let rent = Rent::get()?;
-        let lamports = rent.minimum_balance(ORDER_LEN);
+        // Only the order PDA may close the escrow, or a refund could never complete.
+        if let COption::Some(close_authority) = in_esc.close_authority {
+            if close_authority != *order_ai.key {
+                return Err(OrderError::InvalidTokenAccount.into());
+            }
+        }
         let signer_seeds: &[&[u8]] = &[b"order", owner_ai.key.as_ref(), &nonce.to_le_bytes(), &[bump]];
-        invoke_signed(
-            &system_instruction::create_account(
-                payer_ai.key,
-                order_ai.key,
-                lamports,
-                ORDER_LEN as u64,
-                program_id,
-            ),
-            &[payer_ai.clone(), order_ai.clone(), system_program_ai.clone()],
-            &[signer_seeds],
-        )?;
+        Self::create_order_account(payer_ai, order_ai, system_program_ai, program_id, signer_seeds)?;
 
-        // Fund the input escrow from the owner (owner signs — authority-agnostic).
         invoke(
             &spl_token::instruction::transfer(
                 token_program_ai.key,
@@ -190,9 +163,6 @@ impl Processor {
             owner: *owner_ai.key,
             pool: *pool_ai.key,
             input_escrow: *input_escrow_ai.key,
-            // Deprecated (fee-from-input model has no output escrow). Field kept
-            // for account-layout stability so orders placed by the prior program
-            // version still parse and stay cancellable.
             output_escrow: Pubkey::default(),
             dst_ata: *dst_ata_ai.key,
             nonce,
@@ -216,14 +186,12 @@ impl Processor {
         let input_escrow_ai = next_account_info(it)?;
         let dst_ata_ai = next_account_info(it)?;
         let keeper_fee_ai = next_account_info(it)?;
-        // DEX swap accounts.
         let dex_program_ai = next_account_info(it)?;
-        let pool_ai = next_account_info(it)?; // swapState
+        let pool_ai = next_account_info(it)?;
         let pool_authority_ai = next_account_info(it)?;
         let src_vault_ai = next_account_info(it)?;
         let dst_vault_ai = next_account_info(it)?;
         let pool_mint_ai = next_account_info(it)?;
-        let fee_account_ai = next_account_info(it)?;
         let src_mint_ai = next_account_info(it)?;
         let dst_mint_ai = next_account_info(it)?;
         let token_program_ai = next_account_info(it)?;
@@ -234,14 +202,12 @@ impl Processor {
         }
         let now = Clock::get()?.unix_timestamp;
         if order.is_expired(now) {
-            return Err(OrderError::NotOpen.into()); // expired → must be cranked, not filled
+            return Err(OrderError::NotOpen.into());
         }
         if !order.dca_ready(now) {
             return Err(OrderError::IntervalNotElapsed.into());
         }
 
-        // Pin the CPI target + token program (the arbitrary-CPI class), and
-        // match every account against Order state.
         Self::check_dex_program(dex_program_ai.key)?;
         Self::check_token_program(token_program_ai.key)?;
         if *pool_ai.key != order.pool
@@ -250,14 +216,41 @@ impl Processor {
         {
             return Err(OrderError::InvalidTokenAccount.into());
         }
-        // Fee-from-input model: the swap output lands DIRECTLY in the owner's ATA
-        // (no output escrow). Guard that dst_ata really is the owner's, right-mint
-        // account so a keeper can't redirect proceeds.
-        let dst = spl_token::state::Account::unpack(&dst_ata_ai.data.borrow())?;
-        if dst.owner != order.owner || dst.mint != *dst_mint_ai.key {
-            return Err(OrderError::InvalidTokenAccount.into());
-        }
-        // The keeper is paid in the INPUT token, skimmed from the tranche.
+        // Native SOL out to an address with no account: pay via a temporary wSOL account.
+        // The state of `dst_ata`, not the keeper, picks the path.
+        let plain_sol = *dst_mint_ai.key == spl::native_mint::id()
+            && *dst_ata_ai.owner == system_program::id()
+            && dst_ata_ai.data_is_empty();
+        let native_payout = if plain_sol {
+            let temp_ai = next_account_info(it)?;
+            let rent_dest_ai = next_account_info(it)?;
+            let owner_ai = next_account_info(it)?;
+            if *owner_ai.key != order.owner || *temp_ai.owner != spl::id() {
+                return Err(OrderError::InvalidTokenAccount.into());
+            }
+            let temp = spl::state::Account::unpack(&temp_ai.data.borrow())?;
+            let reserve = match temp.is_native {
+                solana_program::program_option::COption::Some(r) => r,
+                solana_program::program_option::COption::None => {
+                    return Err(OrderError::InvalidTokenAccount.into())
+                }
+            };
+            if temp.owner != *order_ai.key || temp.mint != *dst_mint_ai.key {
+                return Err(OrderError::InvalidTokenAccount.into());
+            }
+            Some((temp_ai, rent_dest_ai, owner_ai, reserve))
+        } else {
+            let dst = spl::state::Account::unpack(&dst_ata_ai.data.borrow())?;
+            if dst.owner != order.owner || dst.mint != *dst_mint_ai.key {
+                return Err(OrderError::InvalidTokenAccount.into());
+            }
+            // Plain-SOL accounts here would leave their wSOL rent stranded.
+            if it.len() != 0 {
+                return Err(OrderError::InvalidTokenAccount.into());
+            }
+            None
+        };
+        let swap_dst_ai = native_payout.map_or(dst_ata_ai, |(temp_ai, ..)| temp_ai);
         let keeper_fee_acct = spl_token::state::Account::unpack(&keeper_fee_ai.data.borrow())?;
         if keeper_fee_acct.mint != *src_mint_ai.key {
             return Err(OrderError::InvalidTokenAccount.into());
@@ -265,13 +258,9 @@ impl Processor {
 
         let tranche = order.next_tranche_in();
         let eff_min_out = order.effective_min_out(tranche)?;
-        // Fee from the INPUT side (no output escrow, no gross-up): the keeper
-        // takes keeper_fee_bps of the tranche in the input token; the remainder
-        // is swapped straight into the owner's ATA with the order's per-tranche
-        // floor as the DEX slippage guard. The owner nets the FULL swap output.
         let (keeper_fee, swap_in) = split_output(tranche, order.keeper_fee_bps)?;
 
-        // EFFECTS FIRST: debit + stamp before any external CPI.
+        // Effects first: debit before any CPI.
         order.debit(tranche)?;
         order.last_exec_ts = now;
         order.pack(&mut order_ai.data.borrow_mut());
@@ -283,7 +272,6 @@ impl Processor {
             &[order.bump],
         ];
 
-        // Pay the keeper their input-token fee out of the escrow.
         if keeper_fee > 0 {
             Self::escrow_transfer(
                 token_program_ai,
@@ -295,8 +283,7 @@ impl Processor {
             )?;
         }
 
-        // Swap the remainder straight into the owner's ATA. min_out = the order's
-        // per-tranche floor; the DEX's slippage guard reverts an underpriced fill.
+        // The order's floor is the swap's minimum out, so an underpriced fill reverts.
         let mut swap_data = Vec::with_capacity(17);
         swap_data.push(0x01u8); // exact-in
         swap_data.extend_from_slice(&swap_in.to_le_bytes());
@@ -304,15 +291,14 @@ impl Processor {
         let swap_ix = Instruction {
             program_id: DEX_PROGRAM_ID,
             accounts: vec![
-                AccountMeta::new_readonly(*pool_ai.key, false),
+                AccountMeta::new(*pool_ai.key, false),
                 AccountMeta::new_readonly(*pool_authority_ai.key, false),
-                AccountMeta::new_readonly(*order_ai.key, true), // user_transfer_authority = order PDA
+                AccountMeta::new_readonly(*order_ai.key, true),
                 AccountMeta::new(*input_escrow_ai.key, false),
                 AccountMeta::new(*src_vault_ai.key, false),
                 AccountMeta::new(*dst_vault_ai.key, false),
-                AccountMeta::new(*dst_ata_ai.key, false), // destination = owner's ATA (no output escrow)
+                AccountMeta::new(*swap_dst_ai.key, false),
                 AccountMeta::new(*pool_mint_ai.key, false),
-                AccountMeta::new(*fee_account_ai.key, false),
                 AccountMeta::new_readonly(*src_mint_ai.key, false),
                 AccountMeta::new_readonly(*dst_mint_ai.key, false),
                 AccountMeta::new_readonly(*token_program_ai.key, false),
@@ -324,21 +310,24 @@ impl Processor {
         invoke_signed(
             &swap_ix,
             &[
+                dex_program_ai.clone(),
                 pool_ai.clone(),
                 pool_authority_ai.clone(),
                 order_ai.clone(),
                 input_escrow_ai.clone(),
                 src_vault_ai.clone(),
                 dst_vault_ai.clone(),
-                dst_ata_ai.clone(),
+                swap_dst_ai.clone(),
                 pool_mint_ai.clone(),
-                fee_account_ai.clone(),
                 src_mint_ai.clone(),
                 dst_mint_ai.clone(),
                 token_program_ai.clone(),
             ],
             &[signer_seeds],
         )?;
+        if let Some((temp_ai, rent_dest_ai, owner_ai, reserve)) = native_payout {
+            Self::pay_native_out(token_program_ai, temp_ai, order_ai, rent_dest_ai, owner_ai, reserve, signer_seeds)?;
+        }
         Ok(())
     }
 
@@ -362,10 +351,8 @@ impl Processor {
             return Err(OrderError::InvalidTokenAccount.into());
         }
 
-        // Refund the token balance, then reclaim ALL rent (escrow ATA + order
-        // state account) to the owner — nothing stranded. The order ceases to
-        // exist; the app treats a since-closed order as gone (readOrders → null).
-        Self::refund_escrow(token_program_ai, input_escrow_ai, owner_src_ai, order_ai, &order)?;
+        let to_lamports = Self::native_refund_as_lamports(input_escrow_ai, owner_src_ai, &order)?;
+        Self::refund_escrow(token_program_ai, input_escrow_ai, owner_src_ai, order_ai, &order, to_lamports)?;
         Self::close_escrow(token_program_ai, input_escrow_ai, owner_ai, order_ai, &order)?;
         Self::close_state_account(order_ai, owner_ai)?;
         Ok(())
@@ -391,35 +378,21 @@ impl Processor {
         if *input_escrow_ai.key != order.input_escrow {
             return Err(OrderError::InvalidTokenAccount.into());
         }
-        // Permissionless: funds + rent only ever return to the owner's own
-        // accounts (token refund → owner_src; SOL rent → owner).
+        // Permissionless: funds and rent only go to the owner.
         if *owner_ai.key != order.owner {
             return Err(OrderError::InvalidTokenAccount.into());
         }
-        // Unpacking alone only proves the BYTES decode like a token account —
-        // a foreign-program account can satisfy that. Pin the owning program
-        // first so the guard means what it reads as.
-        if *owner_src_ai.owner != spl_token::id() {
-            return Err(OrderError::InvalidTokenAccount.into());
-        }
-        let refund = spl_token::state::Account::unpack(&owner_src_ai.data.borrow())?;
-        if refund.owner != order.owner {
-            return Err(OrderError::InvalidTokenAccount.into());
+        let to_lamports = Self::native_refund_as_lamports(input_escrow_ai, owner_src_ai, &order)?;
+        if !to_lamports && !Self::escrow_is_native(input_escrow_ai)? {
+            Self::check_refund_destination(owner_src_ai, &order)?;
         }
 
-        Self::refund_escrow(token_program_ai, input_escrow_ai, owner_src_ai, order_ai, &order)?;
+        Self::refund_escrow(token_program_ai, input_escrow_ai, owner_src_ai, order_ai, &order, to_lamports)?;
         Self::close_escrow(token_program_ai, input_escrow_ai, owner_ai, order_ai, &order)?;
         Self::close_state_account(order_ai, owner_ai)?;
         Ok(())
     }
 
-    /// Permissionless reclamation of a FILLED order's rent. A fully-executed
-    /// order's escrow should be empty, but anyone can donate to the (public,
-    /// derivable) escrow ATA — SPL `close_account` reverts on a nonzero
-    /// balance — so any residue is refunded to the owner first, then both the
-    /// escrow ATA and the state account are closed, returning the lamports to
-    /// the owner. Anyone may call it (a keeper can sweep), but funds only ever
-    /// go to `order.owner`.
     fn close_filled(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         let it = &mut accounts.iter();
         let order_ai = next_account_info(it)?;
@@ -431,33 +404,65 @@ impl Processor {
         let order = Self::load_order(program_id, order_ai)?;
         Self::check_token_program(token_program_ai.key)?;
         if order.status != STATUS_FILLED || order.remaining_in != 0 {
-            return Err(OrderError::NotOpen.into()); // only fully-filled orders
+            return Err(OrderError::NotOpen.into());
         }
         if *owner_ai.key != order.owner || *input_escrow_ai.key != order.input_escrow {
             return Err(OrderError::InvalidTokenAccount.into());
         }
-        // Permissionless: the refund destination must be the owner's own
-        // account (mirrors crank_expired) — otherwise a caller could name
-        // their own account and steal a donated/residual balance.
-        // Unpacking alone only proves the BYTES decode like a token account —
-        // a foreign-program account can satisfy that. Pin the owning program
-        // first so the guard means what it reads as.
-        if *owner_src_ai.owner != spl_token::id() {
-            return Err(OrderError::InvalidTokenAccount.into());
+        // Permissionless: the refund destination must be the owner's own account.
+        let to_lamports = Self::native_refund_as_lamports(input_escrow_ai, owner_src_ai, &order)?;
+        if !to_lamports && !Self::escrow_is_native(input_escrow_ai)? {
+            Self::check_refund_destination(owner_src_ai, &order)?;
         }
-        let refund = spl_token::state::Account::unpack(&owner_src_ai.data.borrow())?;
-        if refund.owner != order.owner {
-            return Err(OrderError::InvalidTokenAccount.into());
-        }
-        Self::refund_escrow(token_program_ai, input_escrow_ai, owner_src_ai, order_ai, &order)?;
+        Self::refund_escrow(token_program_ai, input_escrow_ai, owner_src_ai, order_ai, &order, to_lamports)?;
         Self::close_escrow(token_program_ai, input_escrow_ai, owner_ai, order_ai, &order)?;
         Self::close_state_account(order_ai, owner_ai)?;
         Ok(())
     }
 
-    // ── helpers ──────────────────────────────────────────────────────────────
+    /// Create the order account. An address that already holds lamports (a donation) is topped up to
+    /// rent exemption, then allocated and assigned, since `create_account` would fail.
+    fn create_order_account<'a>(
+        payer_ai: &AccountInfo<'a>,
+        order_ai: &AccountInfo<'a>,
+        system_program_ai: &AccountInfo<'a>,
+        program_id: &Pubkey,
+        signer_seeds: &[&[u8]],
+    ) -> ProgramResult {
+        let required = Rent::get()?.minimum_balance(ORDER_LEN);
+        let current = order_ai.lamports();
+        if current == 0 {
+            return invoke_signed(
+                &system_instruction::create_account(
+                    payer_ai.key,
+                    order_ai.key,
+                    required,
+                    ORDER_LEN as u64,
+                    program_id,
+                ),
+                &[payer_ai.clone(), order_ai.clone(), system_program_ai.clone()],
+                &[signer_seeds],
+            );
+        }
+        if current < required {
+            invoke(
+                &system_instruction::transfer(payer_ai.key, order_ai.key, required - current),
+                &[payer_ai.clone(), order_ai.clone(), system_program_ai.clone()],
+            )?;
+        }
+        invoke_signed(
+            &system_instruction::allocate(order_ai.key, ORDER_LEN as u64),
+            &[order_ai.clone(), system_program_ai.clone()],
+            &[signer_seeds],
+        )?;
+        invoke_signed(
+            &system_instruction::assign(order_ai.key, program_id),
+            &[order_ai.clone(), system_program_ai.clone()],
+            &[signer_seeds],
+        )
+    }
 
-    /// Load + validate a program-owned, initialized order.
+    /// Load an initialized order owned by this program.
     fn load_order(program_id: &Pubkey, order_ai: &AccountInfo) -> Result<Order, ProgramError> {
         if order_ai.owner != program_id {
             return Err(ProgramError::IllegalOwner);
@@ -469,7 +474,7 @@ impl Processor {
         Ok(order)
     }
 
-    /// Reject a CPI target that isn't the pinned DEX program (arbitrary-CPI).
+    /// Require the pinned DEX program.
     fn check_dex_program(key: &Pubkey) -> ProgramResult {
         if *key != DEX_PROGRAM_ID {
             return Err(OrderError::IncorrectDexProgram.into());
@@ -477,7 +482,7 @@ impl Processor {
         Ok(())
     }
 
-    /// Reject a token program that isn't SPL Token (arbitrary-CPI; the farm bug).
+    /// Require the SPL Token program.
     fn check_token_program(key: &Pubkey) -> ProgramResult {
         if *key != spl_token::id() {
             return Err(OrderError::IncorrectTokenProgram.into());
@@ -485,7 +490,7 @@ impl Processor {
         Ok(())
     }
 
-    /// Move `amount` out of an order-PDA-owned escrow (order PDA signs).
+    /// Transfer out of an order-PDA-owned account, signed by the order PDA.
     fn escrow_transfer<'a>(
         token_program_ai: &AccountInfo<'a>,
         from_ai: &AccountInfo<'a>,
@@ -508,16 +513,102 @@ impl Processor {
         )
     }
 
-    /// Refund the full input-escrow balance to the owner's account.
+    /// Whether the escrow holds wSOL.
+    fn escrow_is_native(input_escrow_ai: &AccountInfo) -> Result<bool, ProgramError> {
+        let esc = spl::state::Account::unpack(&input_escrow_ai.data.borrow())?;
+        Ok(esc.mint == spl::native_mint::id())
+    }
+
+    /// Require `owner_src_ai` to be an SPL token account of the order owner.
+    fn check_refund_destination(owner_src_ai: &AccountInfo, order: &Order) -> ProgramResult {
+        // Unpacking only proves the bytes decode; pin the owning program too.
+        if *owner_src_ai.owner != spl::id() {
+            return Err(OrderError::InvalidTokenAccount.into());
+        }
+        let refund = spl::state::Account::unpack(&owner_src_ai.data.borrow())?;
+        if refund.owner != order.owner {
+            return Err(OrderError::InvalidTokenAccount.into());
+        }
+        Ok(())
+    }
+
+    /// For a wSOL escrow, whether the refund is paid as lamports: only when `owner_src_ai` is the
+    /// owner's empty canonical wSOL address. An existing wSOL account always gets wSOL. False for any
+    /// other escrow.
+    fn native_refund_as_lamports(
+        input_escrow_ai: &AccountInfo,
+        owner_src_ai: &AccountInfo,
+        order: &Order,
+    ) -> Result<bool, ProgramError> {
+        if !Self::escrow_is_native(input_escrow_ai)? {
+            return Ok(false);
+        }
+        if *owner_src_ai.owner == spl::id() {
+            Self::check_refund_destination(owner_src_ai, order)?;
+            return Ok(false);
+        }
+        let (owner_wsol, _) = Pubkey::find_program_address(
+            &[order.owner.as_ref(), spl::id().as_ref(), spl::native_mint::id().as_ref()],
+            &ATA_PROGRAM_ID,
+        );
+        if *owner_src_ai.key != owner_wsol
+            || *owner_src_ai.owner != system_program::id()
+            || !owner_src_ai.data_is_empty()
+        {
+            return Err(OrderError::InvalidTokenAccount.into());
+        }
+        Ok(true)
+    }
+
+    /// Close the temporary wSOL output account, pay the owner the output as lamports and return the
+    /// rent to the keeper.
+    fn pay_native_out<'a>(
+        tp_ai: &AccountInfo<'a>,
+        dst_ai: &AccountInfo<'a>,
+        order_ai: &AccountInfo<'a>,
+        rent_dest_ai: &AccountInfo<'a>,
+        owner_ai: &AccountInfo<'a>,
+        reserve: u64,
+        signer_seeds: &[&[u8]],
+    ) -> ProgramResult {
+        let total = dst_ai.lamports();
+        let to_owner = total.checked_sub(reserve).ok_or(OrderError::Overflow)?;
+        // An empty system account cannot end the transaction below the rent-exempt minimum.
+        if owner_ai.lamports() == 0 && to_owner < Rent::get()?.minimum_balance(0) {
+            return Err(OrderError::PayoutBelowRent.into());
+        }
+        invoke_signed(
+            &spl::instruction::close_account(
+                tp_ai.key,
+                dst_ai.key,
+                order_ai.key,
+                order_ai.key,
+                &[],
+            )?,
+            &[dst_ai.clone(), order_ai.clone(), tp_ai.clone()],
+            &[signer_seeds],
+        )?;
+        let order_left = order_ai.lamports().checked_sub(total).ok_or(OrderError::Overflow)?;
+        **order_ai.try_borrow_mut_lamports()? = order_left;
+        let owner_new = owner_ai.lamports().checked_add(to_owner).ok_or(OrderError::Overflow)?;
+        **owner_ai.try_borrow_mut_lamports()? = owner_new;
+        let keeper_new = rent_dest_ai.lamports().checked_add(reserve).ok_or(OrderError::Overflow)?;
+        **rent_dest_ai.try_borrow_mut_lamports()? = keeper_new;
+        Ok(())
+    }
+
+    /// Refund the escrow balance to `owner_src_ai`. With `to_lamports` nothing moves: closing the
+    /// escrow pays the owner.
     fn refund_escrow<'a>(
         token_program_ai: &AccountInfo<'a>,
         input_escrow_ai: &AccountInfo<'a>,
         owner_src_ai: &AccountInfo<'a>,
         order_ai: &AccountInfo<'a>,
         order: &Order,
+        to_lamports: bool,
     ) -> ProgramResult {
-        let bal = spl_token::state::Account::unpack(&input_escrow_ai.data.borrow())?.amount;
-        if bal == 0 {
+        let bal = spl::state::Account::unpack(&input_escrow_ai.data.borrow())?.amount;
+        if bal == 0 || to_lamports {
             return Ok(());
         }
         let signer_seeds: &[&[u8]] = &[
@@ -536,9 +627,7 @@ impl Processor {
         )
     }
 
-    /// Close the (already-drained) escrow ATA, returning its rent lamports to
-    /// `dest` (the order PDA signs). SPL `close_account` requires a zero token
-    /// balance, so callers MUST `refund_escrow` first.
+    /// Close the escrow into `dest_ai`; a non-wSOL balance must already be refunded.
     fn close_escrow<'a>(
         token_program_ai: &AccountInfo<'a>,
         input_escrow_ai: &AccountInfo<'a>,
@@ -570,10 +659,8 @@ impl Processor {
         )
     }
 
-    /// Close the order state account: drain its rent to `dest`, zero its data,
-    /// and hand it back to the system program so it's reclaimed. Called only on
-    /// a terminal transition (cancel / expiry-crank / filled-close), so the
-    /// account is never re-read afterward in the same tx.
+    /// Move the order account's lamports to `dest_ai`, empty its data and hand it back to the system
+    /// program, so a later top-up leaves an address `Place` can still use.
     fn close_state_account(order_ai: &AccountInfo, dest_ai: &AccountInfo) -> ProgramResult {
         let rent = order_ai.lamports();
         **dest_ai.try_borrow_mut_lamports()? = dest_ai
@@ -581,380 +668,11 @@ impl Processor {
             .checked_add(rent)
             .ok_or(OrderError::Overflow)?;
         **order_ai.try_borrow_mut_lamports()? = 0;
-        // Zero the data; a 0-lamport account is reclaimed by the runtime at
-        // tx-end. These are terminal single-purpose txs (nothing re-reads the
-        // account afterward), so no same-tx revival is possible.
         order_ai.resize(0)?;
+        order_ai.assign(&system_program::id());
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{cell::RefCell, sync::Once};
-
-    #[test]
-    fn check_dex_program_pins_target() {
-        assert!(Processor::check_dex_program(&DEX_PROGRAM_ID).is_ok());
-        let err = Processor::check_dex_program(&Pubkey::new_unique()).unwrap_err();
-        assert_eq!(err, OrderError::IncorrectDexProgram.into());
-    }
-
-    #[test]
-    fn check_token_program_pins_spl() {
-        assert!(Processor::check_token_program(&spl_token::id()).is_ok());
-        let err = Processor::check_token_program(&Pubkey::new_unique()).unwrap_err();
-        assert_eq!(err, OrderError::IncorrectTokenProgram.into());
-    }
-
-    // ── close_filled refund-before-close fixtures ──────────────────────────
-    //
-    // `solana_program::program::invoke_signed` (what `escrow_transfer` and
-    // `close_escrow` call) dispatches to `program_stubs::sol_invoke_signed` on
-    // a non-`solana` target, which forwards to the installed `SyscallStubs`.
-    // That trait's `sol_invoke_signed` IS overridable at the pinned
-    // solana-program 2.1.0 (resolves to 2.3.0; confirmed by reading
-    // solana-cpi 2.2.1 / solana-program-2.3.0's `program.rs`), so a recording
-    // stub can capture the emitted CPI sequence — decoding the SPL tag +
-    // amount straight out of `Instruction::data` — without touching real SPL
-    // runtime state. Stub installation follows the `farm` crate's pattern:
-    // `std::sync::Once`, since syscall stubs are process-global but cargo
-    // runs tests on separate threads; the per-test recording buffer itself is
-    // a `thread_local`, cleared at the start of each test.
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum RecordedIx {
-        Transfer { amount: u64, source: Pubkey, destination: Pubkey },
-        CloseAccount { destination: Pubkey },
-    }
-
-    thread_local! {
-        static RECORDED: RefCell<Vec<RecordedIx>> = RefCell::new(Vec::new());
-        // crank_expired reaches Clock::get(); only one syscall-stub impl can be
-        // installed globally, so the recorder serves the clock too. Per-thread
-        // so parallel tests cannot race on "now".
-        static NOW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
-    }
-
-    struct RecordingStubs;
-    impl solana_program::program_stubs::SyscallStubs for RecordingStubs {
-        fn sol_invoke_signed(
-            &self,
-            instruction: &Instruction,
-            _account_infos: &[AccountInfo],
-            _signers_seeds: &[&[&[u8]]],
-        ) -> ProgramResult {
-            let data = &instruction.data;
-            // SPL Transfer's accounts are [source, destination, authority];
-            // CloseAccount's are [account, destination, authority] — pin
-            // both source and destination so a mutant that swaps the refund
-            // destination (e.g. to a self-transfer, or to the wrong party)
-            // shows up as a recorded-value mismatch, not just a tag/amount
-            // match.
-            let rec = match data[0] {
-                3 => RecordedIx::Transfer {
-                    amount: u64::from_le_bytes(data[1..9].try_into().unwrap()),
-                    source: instruction.accounts[0].pubkey,
-                    destination: instruction.accounts[1].pubkey,
-                },
-                9 => RecordedIx::CloseAccount { destination: instruction.accounts[1].pubkey },
-                other => panic!("unexpected CPI tag in close_filled test: {other}"),
-            };
-            RECORDED.with(|r| r.borrow_mut().push(rec));
-            Ok(())
-        }
-
-        fn sol_get_clock_sysvar(&self, var_addr: *mut u8) -> u64 {
-            let clock = solana_program::clock::Clock {
-                slot: 0,
-                epoch_start_timestamp: 0,
-                epoch: 0,
-                leader_schedule_epoch: 0,
-                unix_timestamp: NOW.with(|n| n.get()),
-            };
-            unsafe { std::ptr::write(var_addr as *mut solana_program::clock::Clock, clock) };
-            solana_program::entrypoint::SUCCESS
-        }
-    }
-
-    static STUBS_INIT: Once = Once::new();
-
-    /// Install the recording stub (once) and clear this thread's recorded-CPI
-    /// buffer for the calling test.
-    fn record_cpis() {
-        STUBS_INIT.call_once(|| {
-            solana_program::program_stubs::set_syscall_stubs(Box::new(RecordingStubs));
-        });
-        RECORDED.with(|r| r.borrow_mut().clear());
-    }
-
-    /// Set this thread's clock for the calling test (stub installed by
-    /// `record_cpis`, which every test that needs either calls first).
-    fn set_clock(now: i64) {
-        record_cpis();
-        NOW.with(|n| n.set(now));
-    }
-
-    fn recorded() -> Vec<RecordedIx> {
-        RECORDED.with(|r| r.borrow().clone())
-    }
-
-    /// A fabricated account, owning its own buffers so `AccountInfo::new` can
-    /// borrow them for the duration of one call.
-    ///
-    /// `data` carries 8 bytes of leading slack before the logical account
-    /// bytes. `AccountInfo::resize` writes the new length 8 bytes *before*
-    /// the data pointer it's given (see `solana-account-info-2.3.0/src/lib.rs:166-174`) —
-    /// on-chain those bytes are the runtime's serialized input-buffer length
-    /// prefix, so the write is valid there. A host fixture that hands
-    /// `AccountInfo::new` a bare `Vec<u8>` has no such prefix, so that write
-    /// lands in the allocator's own chunk header: harmless on macOS (whose
-    /// allocator keeps metadata elsewhere) but corrupts glibc's malloc
-    /// bookkeeping, surfacing as `free(): invalid pointer` at process exit.
-    /// Owning the 8 bytes ourselves keeps the write inside memory we hold.
-    struct Acc {
-        key: Pubkey,
-        lamports: u64,
-        data: Vec<u8>,
-        owner: Pubkey,
-    }
-
-    impl Acc {
-        fn new(key: Pubkey, owner: Pubkey, data: Vec<u8>) -> Self {
-            let mut acc = Acc { key, lamports: 0, data: Vec::new(), owner };
-            acc.set_data(data);
-            acc
-        }
-        fn info(&mut self) -> AccountInfo<'_> {
-            AccountInfo::new(&self.key, false, true, &mut self.lamports, &mut self.data[8..], &self.owner, false, 0)
-        }
-        /// Logical account bytes, i.e. `data` minus the leading 8-byte slack
-        /// `AccountInfo::resize` needs to write into. Tests that want to
-        /// read or rewrite an account's contents must go through this /
-        /// `set_data`, never the raw `data` field.
-        fn data(&self) -> &[u8] {
-            &self.data[8..]
-        }
-        fn set_data(&mut self, data: Vec<u8>) {
-            let mut buf = vec![0u8; 8 + data.len()];
-            buf[8..].copy_from_slice(&data);
-            self.data = buf;
-        }
-    }
-
-    fn accounts_of<'a>(accs: Vec<&'a mut Acc>) -> Vec<AccountInfo<'a>> {
-        accs.into_iter().map(Acc::info).collect()
-    }
-
-    fn token_account_data(mint: Pubkey, owner: Pubkey, amount: u64) -> Vec<u8> {
-        let account = spl_token::state::Account {
-            mint,
-            owner,
-            amount,
-            delegate: solana_program::program_option::COption::None,
-            state: spl_token::state::AccountState::Initialized,
-            is_native: solana_program::program_option::COption::None,
-            delegated_amount: 0,
-            close_authority: solana_program::program_option::COption::None,
-        };
-        let mut data = vec![0u8; spl_token::state::Account::LEN];
-        spl_token::state::Account::pack(account, &mut data).unwrap();
-        data
-    }
-
-    fn order_data(order: &Order) -> Vec<u8> {
-        let mut data = vec![0u8; ORDER_LEN];
-        order.pack(&mut data);
-        data
-    }
-
-    /// A packed FILLED order + its escrow ATA (owned by the order PDA) + a
-    /// candidate refund destination. `owner_src_authority` overrides the
-    /// refund destination's SPL `owner` (authority) field — `None` means the
-    /// happy path (== the order's owner); `Some(x)` exercises the guard.
-    struct CloseFilledFixture {
-        program_id: Pubkey,
-        order: Acc,
-        owner: Acc,
-        escrow: Acc,
-        owner_src: Acc,
-        token_program: Acc,
-    }
-
-    fn close_filled_fixture(escrow_amount: u64, owner_src_authority: Option<Pubkey>) -> CloseFilledFixture {
-        let program_id = Pubkey::new_unique();
-        let owner_key = Pubkey::new_unique();
-        let nonce: u64 = 3;
-        let (order_key, bump) =
-            Pubkey::find_program_address(&[b"order", owner_key.as_ref(), &nonce.to_le_bytes()], &program_id);
-        let escrow_key = Pubkey::new_unique();
-        let mint = Pubkey::new_unique();
-
-        let order = Order {
-            is_initialized: true,
-            bump,
-            status: STATUS_FILLED,
-            owner: owner_key,
-            pool: Pubkey::new_unique(),
-            input_escrow: escrow_key,
-            output_escrow: Pubkey::new_unique(),
-            dst_ata: Pubkey::new_unique(),
-            nonce,
-            a_to_b: true,
-            amount_in_total: 1_000_000,
-            remaining_in: 0,
-            tranche_in: 1_000_000,
-            min_out_per_tranche: 0,
-            interval_secs: 0,
-            last_exec_ts: 0,
-            expiry_ts: 0,
-            keeper_fee_bps: 0,
-        };
-
-        CloseFilledFixture {
-            order: Acc::new(order_key, program_id, order_data(&order)),
-            owner: Acc::new(owner_key, Pubkey::default(), vec![]),
-            escrow: Acc::new(escrow_key, spl_token::id(), token_account_data(mint, order_key, escrow_amount)),
-            owner_src: Acc::new(
-                Pubkey::new_unique(),
-                spl_token::id(),
-                token_account_data(mint, owner_src_authority.unwrap_or(owner_key), 0),
-            ),
-            token_program: Acc::new(spl_token::id(), Pubkey::default(), vec![]),
-            program_id,
-        }
-    }
-
-    impl CloseFilledFixture {
-        fn call(&mut self) -> ProgramResult {
-            let infos = accounts_of(vec![
-                &mut self.order,
-                &mut self.owner,
-                &mut self.escrow,
-                &mut self.owner_src,
-                &mut self.token_program,
-            ]);
-            Processor::close_filled(&self.program_id, &infos)
-        }
-    }
-
-    // The refund-destination guard unpacks `owner_src` as a token account but
-    // never checked WHICH PROGRAM owns it, so a foreign-program account whose
-    // bytes happen to decode with `owner == order.owner` satisfied it. Harmless
-    // on every reachable path today (SPL rejects a non-token destination when
-    // funds actually move, and the zero-balance path moves nothing), but the
-    // guard read as validating a token account while only validating bytes that
-    // decode like one.
-    // crank_expired carries the identical guard, so it needs its own test —
-    // the close_filled test above passes even with crank's copy deleted.
-    // Reuses the close_filled fixture: crank takes the same first four
-    // accounts, and the guard runs before any status check, so an OPEN-vs-
-    // FILLED difference cannot mask the refusal.
-    #[test]
-    fn crank_expired_rejects_owner_src_not_owned_by_token_program() {
-        // crank needs an OPEN, EXPIRED order, so rebuild the order account as
-        // OPEN and put the clock past its expiry. The guard sits after those
-        // checks, so both must pass for the refusal to be the thing observed.
-        let mut fx = close_filled_fixture(7, None);
-        let mut order = Order::unpack(fx.order.data()).unwrap();
-        order.status = crate::state::STATUS_OPEN;
-        order.expiry_ts = 100;
-        fx.order.set_data(order_data(&order));
-        set_clock(1_000);
-        fx.owner_src.owner = Pubkey::new_unique();
-        let infos = accounts_of(vec![
-            &mut fx.order,
-            &mut fx.owner,
-            &mut fx.escrow,
-            &mut fx.owner_src,
-            &mut fx.token_program,
-        ]);
-        assert_eq!(
-            Processor::crank_expired(&fx.program_id, &infos).unwrap_err(),
-            OrderError::InvalidTokenAccount.into(),
-            "crank_expired must reject a non-token-program refund destination too"
-        );
-    }
-
-    #[test]
-    fn close_filled_rejects_owner_src_not_owned_by_token_program() {
-        let mut fx = close_filled_fixture(7, None);
-        // Same bytes, same decoded authority — only the owning program differs.
-        fx.owner_src.owner = Pubkey::new_unique();
-        assert_eq!(
-            fx.call().unwrap_err(),
-            OrderError::InvalidTokenAccount.into(),
-            "a non-token-program account must not satisfy the refund-destination guard"
-        );
-    }
-
-    // U1 — the theft guard: before the fix, `close_filled` reads only 4
-    // accounts and ignores a 5th, so a stranger-owned `owner_src` is never
-    // checked and the (no-op) CPIs "succeed".
-    #[test]
-    fn close_filled_rejects_owner_src_not_owned_by_order_owner() {
-        record_cpis();
-        let stranger = Pubkey::new_unique();
-        let mut f = close_filled_fixture(1, Some(stranger));
-        let err = f.call().unwrap_err();
-        assert_eq!(err, OrderError::InvalidTokenAccount.into());
-        assert!(recorded().is_empty(), "the guard must reject before any CPI is attempted");
-    }
-
-    // U2 — before the fix, `close_filled` never refunds, so the recorded
-    // sequence would be `[CloseAccount]` only and this fails. The
-    // source/destination asserts additionally pin *where* the refund goes:
-    // a mutant that redirects it to the wrong owner account, or to the
-    // escrow itself (an SPL self-transfer — a no-op that would silently
-    // reintroduce the pre-fix bug), must also fail here.
-    #[test]
-    fn close_filled_refunds_full_balance_before_close() {
-        record_cpis();
-        let mut f = close_filled_fixture(7, None);
-        let escrow_key = f.escrow.key;
-        let owner_src_key = f.owner_src.key;
-        let owner_key = f.owner.key;
-        f.call().unwrap();
-        assert_eq!(
-            recorded(),
-            vec![
-                RecordedIx::Transfer { amount: 7, source: escrow_key, destination: owner_src_key },
-                RecordedIx::CloseAccount { destination: owner_key },
-            ]
-        );
-    }
-
-    // U3 — guard: a zero escrow balance skips the transfer CPI (refund_escrow's
-    // documented early-return) but the refund-destination check still runs
-    // unconditionally — a wrong `owner_src` on a zero-balance order is still
-    // rejected, not silently allowed through.
-    #[test]
-    fn close_filled_zero_balance_emits_close_only() {
-        record_cpis();
-        let mut f = close_filled_fixture(0, None);
-        let owner_key = f.owner.key;
-        f.call().unwrap();
-        assert_eq!(recorded(), vec![RecordedIx::CloseAccount { destination: owner_key }]);
-
-        record_cpis();
-        let stranger = Pubkey::new_unique();
-        let mut wrong = close_filled_fixture(0, Some(stranger));
-        let err = wrong.call().unwrap_err();
-        assert_eq!(err, OrderError::InvalidTokenAccount.into());
-    }
-
-    // U4 — regression: the pre-existing FILLED-only status gate still rejects
-    // an OPEN order.
-    #[test]
-    fn close_filled_rejects_open_status() {
-        record_cpis();
-        let mut f = close_filled_fixture(0, None);
-        let mut order = Order::unpack(f.order.data()).unwrap();
-        order.status = crate::state::STATUS_OPEN;
-        order.remaining_in = 1_000_000;
-        f.order.set_data(order_data(&order));
-        let err = f.call().unwrap_err();
-        assert_eq!(err, OrderError::NotOpen.into());
-    }
-}
+mod tests;

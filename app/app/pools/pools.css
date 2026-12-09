@@ -1,0 +1,51 @@
+/* Pools table: sortable headings, and the cue that a phone can scroll the table sideways. */
+.pools-card { position: relative; }
+.pools-scroll { overflow-x: auto; }
+.sort-btn { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; min-height: 32px; font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; white-space: nowrap; }
+.th-right .sort-btn { flex-direction: row-reverse; }
+.sort-btn:hover { color: var(--ink); }
+.sort-btn:focus-visible { outline: 2px solid var(--bridge); outline-offset: 2px; border-radius: 4px; }
+.sort-mark { display: inline-block; min-width: 10px; font-size: 9px; color: var(--bridge); }
+.tbl th[aria-sort="ascending"], .tbl th[aria-sort="descending"] { color: var(--ink); }
+.pools-search { margin: 0 0 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.pools-search .chip[aria-pressed="true"] { border-color: var(--bridge); color: var(--ink); }
+.pools-search input { flex: 1 1 220px; width: 100%; max-width: 360px; box-sizing: border-box; min-height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); font: inherit; }
+.pools-search input:focus-visible { outline: 2px solid var(--bridge); outline-offset: 1px; }
+.pools-state { padding: 12px 16px; color: var(--muted); }
+.pools-state.err { color: var(--down); }
+.pair-link { color: inherit; text-decoration: none; white-space: nowrap; }
+.pair-link:hover b { text-decoration: underline; }
+.pair-link:focus-visible { outline: 2px solid var(--bridge); outline-offset: 2px; border-radius: 4px; }
+.pools-retry { margin-left: 12px; padding: 8px 14px; font-size: 14px; }
+.pools-fade { position: absolute; top: 0; right: 0; bottom: 34px; width: 36px; pointer-events: none; border-radius: 0 var(--r) 0 0; background: linear-gradient(to right, transparent, var(--panel)); }
+.pools-cue { text-align: center; font-size: 13px; color: var(--muted); padding: 10px 12px 6px; }
+@media (max-width: 720px) {
+  .pools-actions { flex-wrap: wrap; }
+  .pools-actions .btn { min-height: 44px; }
+  .sort-btn { min-height: 44px; }
+  .pools-retry { display: block; margin: 10px 0 0; min-height: 44px; }
+}
+/* Row actions: the same two pills on every row, Swap outlined and Add filled. */
+.btn.row-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 14px; border-radius: 999px; font-size: 14px; text-decoration: none; white-space: nowrap; }
+.row-acts { display: flex; justify-content: flex-end; gap: 8px; }
+.pair-text { min-width: 0; }
+.pool-meta { font-size: 13px; color: var(--faint); margin-top: 2px; }
+.show-sm, .btn.row-btn.show-sm { display: none; }
+@media (max-width: 720px) {
+  .hide-sm, .btn.row-btn.hide-sm { display: none; }
+  .show-sm { display: block; }
+  .btn.row-btn.show-sm { display: inline-flex; }
+  .pools-card .tbl td, .my-pools-card .tbl td { padding: 12px 8px; }
+  .pools-card .tbl th, .my-pools-card .tbl th { padding: 0 8px 10px; }
+  .btn.row-btn { min-height: 44px; padding: 0 12px; }
+  .row-acts { gap: 6px; }
+}
+
+/* Open pools: the marker and labels under a pool's name, and the Show all block. */
+.open-marks { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; }
+.open-marks .ttag { margin-left: 0; }
+.open-marks .badge { font-size: 11px; padding: 1px 8px; }
+.unl-head { padding: 14px 12px 6px; color: var(--muted); font-size: 13px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.unl-foot { padding: 12px; color: var(--muted); text-align: left; }
+.unl-foot .btn { margin-left: 8px; padding: 8px 14px; font-size: 14px; }
+.row-no-trade { color: var(--muted); font-size: 13px; white-space: nowrap; cursor: default; }

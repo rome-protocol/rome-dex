@@ -1,10 +1,10 @@
 // Unit tests for lib/oracle price-map containment (node-side, txerror.spec
-// pattern). Live break 2026-07-09: the ETH/USD adapter reverting
+// pattern). A live break: the ETH/USD adapter reverting
 // StalePriceFeed() (0x1087e109 — its keeper refreshes every 180s against a 60s
 // on-chain window) took down the ENTIRE analytics page: fetchPrice throws on a
 // revert and fetchPrices' bare Promise.all rejected the whole map. One dead
 // feed must cost exactly its own USD figures, nothing else.
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 import { fetchPrices, fetchPrice } from "../lib/oracle";
 
 const FEEDS = {

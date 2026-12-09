@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-Rome-Protocol
 pragma solidity ^0.8.24;
 
 interface ICrossProgramInvocation {

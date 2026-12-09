@@ -1,0 +1,24 @@
+{
+  "capturedAt": "2026-09-14T22:20:14.064Z",
+  "rpc": "https://api.devnet.solana.com",
+  "accounts": {
+    "SOL/USD": {
+      "address": "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE",
+      "feedId": "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
+      "data": "IvEjY51+9M1gMUcENA3t3zcf1CRyFI8kjp0abRpesqw6zYt/1dayQwHvDYtv2izrpB2hXUCV0do5Kg0vjtDGx7wPTPrIwoC1bYzfuWgCAAAAdBMQAAAAAAD4////JnKoagAAAAAlcqhqAAAAAAIfLWkCAAAAUy0RAAAAAADQ0bUdAAAAAAA=",
+      "owner": "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ"
+    },
+    "USDC/USD": {
+      "address": "Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX",
+      "feedId": "eaa020c61cc479712813461ce153894a96a6c00b21ed0cfc2798d1f9a9e9c94a",
+      "data": "IvEjY51+9M2+k5qDCfVkBxh//zCsVLFpSYvpn22OG/1CRGgM1PfR4gHqoCDGHMR5cSgTRhzhU4lKlqbACyHtDPwnmNH5qenJSne99QUAAAAA1UAAAAAAAAD4////JnKoagAAAAAlcqhqAAAAAEq59QUAAAAAnDMAAAAAAADX0bUdAAAAAAA=",
+      "owner": "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ"
+    },
+    "ETH/USD": {
+      "address": "42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC",
+      "feedId": "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+      "data": "IvEjY51+9M0s+tJ3r8qoZ8fX/ibg1R3ImRATNYeatjwqqEh2MXE1uwH/YUkakxES3fG9gUfNG2QTdfefWCUSbWZUgIdGNP0KzuC3aHE7AAAAAtHFAQAAAAD4////JnKoagAAAAAlcqhqAAAAANjvJ387AAAAFmHmAQAAAADd0bUdAAAAAAA=",
+      "owner": "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ"
+    }
+  }
+}

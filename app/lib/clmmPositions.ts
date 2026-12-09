@@ -57,3 +57,28 @@ export function removeBand(owner: string, pool: string, b: Band): void {
     localStorage.setItem(LEGACY_KEY(owner), JSON.stringify(read(LEGACY_KEY(owner)).filter((x) => !(x.lower === b.lower && x.upper === b.upper))));
   } catch { /* ignore */ }
 }
+
+// The positions the CHAIN lists for a wallet (the site's server reads them: GET /api/clmm-positions), added to this device's
+// index, so a position opened on another browser or device shows here too. A failed read changes nothing: the device index
+// still works, and "Track a position" stays the way back. One read per wallet per 20 s, shared by every screen asking.
+const found = new Map<string, { at: number; p: Promise<void> }>();
+// The pools the chain says the wallet holds a position in (any pool of the program, not only the configured ones), from the last good read.
+const poolsFound = new Map<string, string[]>();
+export function discoverBands(chainId: string, owner: string): Promise<void> {
+  const key = `${chainId}:${owner}`;
+  const hit = found.get(key);
+  if (hit && Date.now() - hit.at < 20_000) return hit.p;
+  const p = fetch(`/api/clmm-positions?chain=${encodeURIComponent(chainId)}&owner=${encodeURIComponent(owner)}`, { cache: "no-store", signal: AbortSignal.timeout(8_000) })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d: { bands?: { pool: string; lower: number; upper: number }[] } | null) => {
+      const pools = new Set<string>();
+      for (const b of d?.bands ?? []) if (typeof b?.pool === "string" && Number.isInteger(b.lower) && Number.isInteger(b.upper)) { saveBand(owner, b.pool, { lower: b.lower, upper: b.upper }); pools.add(b.pool); }
+      if (d) poolsFound.set(key, [...pools]);
+    })
+    .catch(() => { found.delete(key); });
+  found.set(key, { at: Date.now(), p });
+  return p;
+}
+
+/** The pools of the wallet's positions from the last good chain read of discoverBands (empty before one, or when it failed). */
+export const discoveredPools = (chainId: string, owner: string): string[] => poolsFound.get(`${chainId}:${owner}`) ?? [];

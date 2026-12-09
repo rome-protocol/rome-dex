@@ -1,6 +1,4 @@
-//! Order account state + the pure economic helpers (gross-up, fee split,
-//! expiry / DCA timing, effects-first debit). The helpers are where the
-//! security-critical invariants live, so they are unit-tested in isolation.
+//! Order account state and the pure helpers for fee split, timing and debit.
 
 use {
     crate::error::OrderError,
@@ -11,66 +9,61 @@ use {
 /// Serialized length of an [`Order`] account.
 pub const ORDER_LEN: usize = 230;
 
-/// Keeper fee hard cap (0.50%). Enforced at `Place`; bounds fee-griefing.
+/// Keeper fee cap in bps (0.50%), enforced at `Place`.
 pub const MAX_KEEPER_FEE_BPS: u16 = 50;
-/// Maximum DCA interval (1 year) — bounds the `interval_secs as i64` cast in
-/// `dca_ready` well below any wrap.
+/// Maximum DCA interval in seconds (1 year); keeps `interval_secs as i64` in `dca_ready` from wrapping.
 pub const MAX_INTERVAL_SECS: u64 = 365 * 24 * 60 * 60;
 /// Basis-point denominator.
 pub const BPS_DENOM: u128 = 10_000;
 
-/// Order lifecycle. Terminal states (Filled/Cancelled/Expired) reject `Execute`.
+/// Order status: open.
 pub const STATUS_OPEN: u8 = 0;
-/// Fully executed — `remaining_in` reached zero.
+/// Order status: `remaining_in` reached zero.
 pub const STATUS_FILLED: u8 = 1;
-/// Cancelled by the owner; escrow refunded.
+/// Order status: cancelled (reserved; cancelling closes the account).
 pub const STATUS_CANCELLED: u8 = 2;
-/// Expired and cranked; escrow refunded to the owner.
+/// Order status: expired (reserved; cranking closes the account).
 pub const STATUS_EXPIRED: u8 = 3;
 
-/// A parked limit or DCA order.
-///
-/// A pure limit order sets `tranche_in == amount_in_total` and `interval_secs
-/// == 0` (one shot). A DCA order sets `tranche_in < amount_in_total` and
-/// `interval_secs > 0` (a tranche each interval until drained or expired).
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Conventionally a limit order (`tranche_in == amount_in_total`, `interval_secs == 0`) or a DCA order
+/// (`tranche_in < amount_in_total`, `interval_secs > 0`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Order {
     /// Whether this account has been initialized.
     pub is_initialized: bool,
-    /// Bump for the order PDA `[b"order", owner, nonce]` (also the escrow owner).
+    /// Bump of the order PDA `[b"order", owner, nonce]`, which owns the escrow.
     pub bump: u8,
-    /// Lifecycle status (see `STATUS_*`).
+    /// Status (`STATUS_*`).
     pub status: u8,
-    /// Order owner: a Solana wallet pubkey OR an EVM user's `external_auth` PDA.
+    /// Owner: a Solana wallet or an EVM user's `external_auth` PDA.
     pub owner: Pubkey,
-    /// The DEX pool (`swapState`) this order swaps through.
+    /// The DEX pool (`swapState`) the order swaps through.
     pub pool: Pubkey,
-    /// Escrow ATA (owned by the order PDA) holding the un-executed input.
+    /// Escrow token account (owned by the order PDA) holding the unexecuted input.
     pub input_escrow: Pubkey,
-    /// Escrow ATA (owned by the order PDA) that receives gross swap output, then
-    /// is split into the keeper fee and the owner's net proceeds.
+    /// Unused: kept for layout stability, always the default key.
     pub output_escrow: Pubkey,
-    /// The owner's output ATA — where the net proceeds are delivered.
+    /// The owner's output account.
     pub dst_ata: Pubkey,
-    /// PDA-derivation nonce (with `owner`), so one owner can hold many orders.
+    /// PDA nonce (with `owner`).
     pub nonce: u64,
-    /// Swap direction across the pool (true = A→B).
+    /// Swap direction (true = A→B).
     pub a_to_b: bool,
-    /// Total input committed at placement.
+    /// Total input committed.
     pub amount_in_total: u64,
-    /// Input not yet executed (effects-first debited before each swap CPI).
+    /// Input not yet executed.
     pub remaining_in: u64,
-    /// Input consumed per execution (== total for a one-shot limit order).
+    /// Input per execution.
     pub tranche_in: u64,
-    /// Minimum NET output per tranche the owner must receive (0 = market).
+    /// Minimum net output per full tranche (above zero).
     pub min_out_per_tranche: u64,
-    /// DCA cadence in seconds (0 = limit / one-shot, execute whenever fillable).
+    /// DCA interval in seconds (0 = limit order).
     pub interval_secs: u64,
-    /// Unix ts of the last execution (0 until first fill).
+    /// Unix time of the last execution (0 before the first).
     pub last_exec_ts: i64,
-    /// Unix ts after which the order may be cranked expired.
+    /// Unix time from which the order is expired.
     pub expiry_ts: i64,
-    /// Keeper fee in basis points of gross output (≤ `MAX_KEEPER_FEE_BPS`).
+    /// Keeper fee in bps of the input tranche.
     pub keeper_fee_bps: u16,
 }
 
@@ -171,37 +164,32 @@ impl Order {
         *keeper_fee_bps = self.keeper_fee_bps.to_le_bytes();
     }
 
-    /// Is the order live (not filled/cancelled/expired)?
+    /// Whether the order is open.
     pub fn is_open(&self) -> bool {
         self.status == STATUS_OPEN
     }
 
-    /// Has the order reached its expiry?
+    /// Whether `now` has reached the expiry.
     pub fn is_expired(&self, now: i64) -> bool {
         now >= self.expiry_ts
     }
 
-    /// Is the next tranche executable at `now` (DCA interval elapsed)?
-    /// Limit orders (`interval_secs == 0`) are always ready while open.
+    /// Whether the DCA interval has elapsed (always true for a limit order).
     pub fn dca_ready(&self, now: i64) -> bool {
         now >= self.last_exec_ts.saturating_add(self.interval_secs as i64)
     }
 
-    /// Input consumed by the next execution: `min(tranche_in, remaining_in)`, so
-    /// the final DCA tranche cleanly drains the remainder.
+    /// Input of the next execution: `min(tranche_in, remaining_in)`.
     pub fn next_tranche_in(&self) -> u64 {
         core::cmp::min(self.tranche_in, self.remaining_in)
     }
 
-    /// The NET output floor for a tranche of `tranche_in_used`. A full tranche
-    /// uses `min_out_per_tranche`; a partial final tranche scales it down
-    /// proportionally, rounding UP (owner's favor) so a small remainder can
-    /// still fill. `tranche_in` is guaranteed > 0 by `Place`.
+    /// Minimum net output for `tranche_in_used`: the full floor for a full tranche, else scaled
+    /// proportionally and rounded up.
     pub fn effective_min_out(&self, tranche_in_used: u64) -> Result<u64, OrderError> {
         if tranche_in_used >= self.tranche_in {
             return Ok(self.min_out_per_tranche);
         }
-        // ceil(min_out · used / tranche_in)
         let num = (self.min_out_per_tranche as u128)
             .checked_mul(tranche_in_used as u128)
             .ok_or(OrderError::Overflow)?;
@@ -210,9 +198,7 @@ impl Order {
         u64::try_from(scaled).map_err(|_| OrderError::Overflow)
     }
 
-    /// Effects-first debit: subtract executed input and flip to Filled at zero.
-    /// Callers MUST invoke this before the swap CPI so a re-entrant / double
-    /// execute sees the reduced `remaining_in`.
+    /// Subtract executed input and set `STATUS_FILLED` at zero. Call before the swap CPI.
     pub fn debit(&mut self, amount: u64) -> Result<(), OrderError> {
         self.remaining_in = self
             .remaining_in
@@ -225,11 +211,8 @@ impl Order {
     }
 }
 
-/// Split an input tranche into `(keeper_fee, swap_in)`. The keeper fee is taken
-/// from the INPUT side (fee-from-input model — no output escrow, no gross-up):
-/// `keeper_fee = floor(tranche·bps/1e4)` (rounds DOWN, owner's favor) and
-/// `keeper_fee + swap_in == tranche` exactly. The remainder is swapped straight
-/// into the owner's ATA, so the owner nets the full swap output.
+/// Split an input tranche into `(keeper_fee, swap_in)`: the fee is `floor(tranche * bps / 10_000)`
+/// and the two sum to `tranche`.
 pub fn split_output(tranche: u64, keeper_fee_bps: u16) -> Result<(u64, u64), OrderError> {
     let fee = (tranche as u128)
         .checked_mul(keeper_fee_bps as u128)
@@ -241,121 +224,4 @@ pub fn split_output(tranche: u64, keeper_fee_bps: u16) -> Result<(u64, u64), Ord
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample() -> Order {
-        Order {
-            is_initialized: true,
-            bump: 253,
-            status: STATUS_OPEN,
-            owner: Pubkey::new_unique(),
-            pool: Pubkey::new_unique(),
-            input_escrow: Pubkey::new_unique(),
-            output_escrow: Pubkey::new_unique(),
-            dst_ata: Pubkey::new_unique(),
-            nonce: 7,
-            a_to_b: true,
-            amount_in_total: 1_000_000,
-            remaining_in: 1_000_000,
-            tranche_in: 250_000,
-            min_out_per_tranche: 990_000,
-            interval_secs: 3_600,
-            last_exec_ts: 1_700_000_000,
-            expiry_ts: 1_700_600_000,
-            keeper_fee_bps: 10,
-        }
-    }
-
-    #[test]
-    fn pack_roundtrip() {
-        let o = sample();
-        let mut buf = [0u8; ORDER_LEN];
-        o.pack(&mut buf);
-        assert_eq!(Order::unpack(&buf).unwrap(), o);
-    }
-
-    // Fee-from-input split: keeper fee rounds DOWN (owner's favor) and the fee +
-    // swapped remainder always reconstruct the tranche exactly, for every fee
-    // within the cap. The owner nets the full swap output of `swap_in`.
-    #[test]
-    fn split_conserves_tranche_and_rounds_down() {
-        for &tranche in &[1u64, 100, 100_000, 1_000_000_000, u64::MAX] {
-            for &bps in &[0u16, 1, 10, 25, MAX_KEEPER_FEE_BPS] {
-                let (fee, swap_in) = split_output(tranche, bps).unwrap();
-                assert_eq!(fee.checked_add(swap_in), Some(tranche), "fee + swap_in must equal the tranche");
-                // Rounded-down fee never exceeds the exact proportional fee.
-                assert!((fee as u128) <= (tranche as u128) * bps as u128 / BPS_DENOM + 1);
-            }
-        }
-    }
-
-    #[test]
-    fn split_zero_fee_swaps_whole_tranche() {
-        assert_eq!(split_output(1_000_000, 0).unwrap(), (0, 1_000_000));
-    }
-
-    #[test]
-    fn debit_effects_first_and_fills_at_zero() {
-        let mut o = sample();
-        o.remaining_in = 250_000;
-        o.debit(100_000).unwrap();
-        assert_eq!(o.remaining_in, 150_000);
-        assert_eq!(o.status, STATUS_OPEN);
-        o.debit(150_000).unwrap();
-        assert_eq!(o.remaining_in, 0);
-        assert_eq!(o.status, STATUS_FILLED, "drains to Filled");
-    }
-
-    #[test]
-    fn debit_rejects_over_remaining() {
-        let mut o = sample();
-        o.remaining_in = 100;
-        assert_eq!(o.debit(101), Err(OrderError::Overflow));
-    }
-
-    #[test]
-    fn dca_ready_respects_interval() {
-        let mut o = sample();
-        o.last_exec_ts = 1_000;
-        o.interval_secs = 60;
-        assert!(!o.dca_ready(1_059), "before interval");
-        assert!(o.dca_ready(1_060), "at interval");
-    }
-
-    #[test]
-    fn limit_order_always_ready() {
-        let mut o = sample();
-        o.interval_secs = 0;
-        o.last_exec_ts = 5_000;
-        assert!(o.dca_ready(5_000));
-    }
-
-    #[test]
-    fn next_tranche_drains_remainder() {
-        let mut o = sample();
-        o.tranche_in = 250_000;
-        o.remaining_in = 100_000; // last partial tranche
-        assert_eq!(o.next_tranche_in(), 100_000);
-    }
-
-    #[test]
-    fn effective_min_out_scales_partial_tranche() {
-        let mut o = sample();
-        o.tranche_in = 250_000;
-        o.min_out_per_tranche = 1_000;
-        // Full tranche → unchanged.
-        assert_eq!(o.effective_min_out(250_000).unwrap(), 1_000);
-        // Half tranche → half the floor.
-        assert_eq!(o.effective_min_out(125_000).unwrap(), 500);
-        // Rounds UP (owner's favor): 1000 * 1 / 250000 = 0.004 → 1.
-        assert_eq!(o.effective_min_out(1).unwrap(), 1);
-    }
-
-    #[test]
-    fn expiry_boundary() {
-        let o = sample();
-        assert!(!o.is_expired(o.expiry_ts - 1));
-        assert!(o.is_expired(o.expiry_ts));
-    }
-}
+mod tests;

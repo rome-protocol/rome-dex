@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-Rome-Protocol
 pragma solidity 0.8.24;
 
 /// Extended foundry cheatcode surface for the pause test suites — adds etch +
@@ -10,8 +10,7 @@ interface IVmPause {
     function mockCall(address, bytes calldata, bytes calldata) external;
 }
 
-/// Shared precompile mock fixture for the trading-path pause tests. The
-/// pause-blocks-* tests need NONE of this — the revert fires in
+/// Shared precompile mock fixture for the trading-path pause tests. The pause-blocks-* tests need NONE of this — the revert fires in
 /// `_pool` before any precompile call, so a mock-free revert is itself proof
 /// no CPI is reached. This fixture is only for the completion-path tests
 /// (unpause restores trading / freeze does not stop trading / etc).

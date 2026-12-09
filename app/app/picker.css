@@ -1,0 +1,65 @@
+/* The token picker's favorites, recent list and clear-search button (components/TokenPicker.tsx). Loaded after theme.css, so a rule here
+   wins a tie; the Rome looks (Aurora, Cream) are the :root[data-rome-theme] rules at the end. Colours are the existing custom properties. */
+
+/* A row: the pick button, and beside it the favorite star. The wrapper carries the hover and chosen backgrounds so they cover both. */
+.trow-wrap { display:flex; align-items:stretch; border-top:1px solid var(--line-2); }
+.trow-wrap:first-child { border-top:0; }
+.trow-wrap .trow { flex:1 1 auto; width:auto; min-width:0; }
+:root .trow-wrap > .trow, :root .trow-wrap > .trow:hover, :root .trow-wrap > .trow:focus-visible, :root .trow-wrap > .trow[aria-pressed="true"] { background:transparent; }
+.trow-wrap[data-selected="true"] { background:rgba(180,92,230,.10); }
+.trow-wrap:hover, .trow-wrap:focus-within { background:var(--line-2); }
+
+.tstar { flex:0 0 auto; width:44px; display:inline-flex; align-items:center; justify-content:center; padding:0; border:0; background:transparent; color:var(--muted); border-radius:10px; }
+.tstar:hover { color:var(--ink); }
+.tstar[aria-pressed="true"] { color:var(--warn); }
+.tstar:focus-visible, .tsearch-x:focus-visible, .tchip:focus-visible, .tquick-clear:focus-visible { outline:2px solid var(--ring, var(--bridge)); outline-offset:-2px; }
+
+/* The clear button inside the search box. */
+.tsearch-x { flex:0 0 auto; width:26px; height:26px; margin-right:-6px; display:inline-flex; align-items:center; justify-content:center; padding:0; border:0; border-radius:8px; background:transparent; color:var(--muted); }
+.tsearch-x:hover { color:var(--ink); background:var(--line-2); }
+
+/* Favorites and Recent above the full list. Chips wrap; more than about two lines of them scroll inside their own box. */
+.tquick { margin-top:12px; }
+.tquick-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px; }
+.tquick-label { font-size:12px; letter-spacing:var(--ls-eyebrow, .08em); text-transform:uppercase; color:var(--faint); font-weight:600; }
+.tquick-clear { padding:4px 8px; margin-right:-8px; min-height:28px; border:0; border-radius:6px; background:transparent; color:var(--muted); font:inherit; font-size:13px; }
+.tquick-clear:hover { color:var(--ink); }
+.tchips { display:flex; flex-wrap:wrap; gap:8px; max-height:84px; overflow-y:auto; padding:1px; }
+.tchip { display:inline-flex; align-items:center; gap:7px; padding:5px 12px 5px 6px; border-radius:999px; border:1px solid var(--line); background:var(--panel-2); color:var(--ink); font:inherit; font-size:14px; font-weight:600; white-space:nowrap; max-width:100%; }
+.tchip:hover { border-color:var(--bridge); }
+
+/* The Rome looks. */
+:root[data-rome-theme] .trow-wrap { border-color:var(--line-2); }
+:root[data-rome-theme] .trow-wrap[data-selected="true"] { background:var(--sel-soft); }
+:root[data-rome-theme] .trow-wrap:hover, :root[data-rome-theme] .trow-wrap:focus-within { background:var(--hover); }
+:root[data-rome-theme] .tchip { background:var(--chip-bg); border-color:var(--btn2-edge); }
+:root[data-rome-theme] .tchip:hover { border-color:var(--ring); }
+:root[data-rome-theme] .tstar:focus-visible, :root[data-rome-theme] .tsearch-x:focus-visible, :root[data-rome-theme] .tchip:focus-visible, :root[data-rome-theme] .tquick-clear:focus-visible { outline:2px solid var(--ring); outline-offset:-2px; }
+:root[data-rome-theme] .tstar, :root[data-rome-theme] .tsearch-x, :root[data-rome-theme] .tquick-clear { color:var(--muted); }
+:root[data-rome-theme] .tstar:hover, :root[data-rome-theme] .tsearch-x:hover, :root[data-rome-theme] .tquick-clear:hover { color:var(--ink); }
+:root[data-rome-theme] .tstar[aria-pressed="true"] { color:var(--warn); }
+:root[data-rome-theme] .tsearch-x:hover { background:var(--hover); }
+
+/* Open pools: the tag of a token that is not verified, the market list's labels and Show all, and the review's token facts (components/TokenTag.tsx, SwapPanel.tsx). */
+.ttag { display:inline-flex; align-items:center; margin-left:6px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); color:var(--warn); font-size:11px; font-weight:600; letter-spacing:.02em; white-space:nowrap; vertical-align:middle; }
+.ttag-look { color:var(--down); }
+.ttag-open { color:var(--muted); margin-left:0; }
+.market-main { display:flex; flex-direction:column; align-items:flex-start; gap:3px; min-width:0; }
+.market-tags { display:flex; flex-wrap:wrap; gap:4px; }
+.market-tags .ttag { margin-left:0; }
+.btn-swap-anyway { white-space:nowrap; }
+@media (max-width:480px) { .btn-swap-anyway { font-size:14px; padding-left:12px; padding-right:12px; } }
+.pill-tag { display:flex; justify-content:flex-end; }
+.pill-tag .ttag { margin:4px 0 0; }
+.mkt-all { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:8px; font-size:13.5px; color:var(--muted); }
+.mkt-all .chip[aria-pressed="true"] { border-color:var(--bridge); color:var(--ink); }
+.trow[disabled] { opacity:.6; cursor:not-allowed; }
+.trow-why { color:var(--muted); font-size:12.5px; }
+.rv-token { margin-top:12px; padding:10px 12px; border-radius:10px; border:1px solid var(--line); font-size:13.5px; line-height:1.45; }
+.rv-token + .rv-token { margin-top:8px; }
+.rv-token-head { display:flex; flex-wrap:wrap; align-items:center; gap:2px 0; font-weight:600; }
+.rv-addr { display:flex; align-items:flex-start; gap:6px; margin-top:4px; color:var(--muted); font-size:12.5px; word-break:break-all; }
+.rv-addr button, .rv-addr a { flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center; min-width:28px; min-height:28px; padding:0; border:0; border-radius:6px; background:transparent; color:var(--muted); }
+.rv-addr button:hover, .rv-addr a:hover { color:var(--ink); }
+.rv-line { margin-top:2px; color:var(--muted); }
+.note.trade-review { max-height:none; overflow:visible; color:var(--ink); }

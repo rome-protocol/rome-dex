@@ -1,22 +1,26 @@
 // clmmPoolTrade.ts — trade a CLMM pool YOU created, from the /pools list. Mirrors
 // myPoolTrade.ts (constant-product) for the concentrated case: quote client-side
 // via the byte-faithful engine mirror (quoteClmmExactInSync) over the live pool +
-// its walk-order tick arrays, and execute by explicit accounts — Solana direct
-// Swap (tag 7), or EVM DIRECT-CPI. The pool's tick spacing + current tick are read
-// on-chain, so the walk arrays are derived at trade time (nothing extra to store).
+// the tick arrays its bitmap says hold an initialized tick, and execute by explicit
+// accounts — Solana direct Swap (tag 7), or EVM DIRECT-CPI. The pool, its bitmap and
+// the arrays are read on-chain at trade time (nothing extra to store); only the
+// arrays the quote says the swap reads go into the instruction.
 
 import { ethers } from "ethers";
-import { ComputeBudgetProgram, Connection, PublicKey, Transaction, TransactionInstruction } from "@solana/web3.js";
-import {
-  getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, TOKEN_PROGRAM_ID,
-} from "@solana/spl-token";
-import { CPI_PRECOMPILE, evmPdaFor, buildEvmCalldata, type AccMeta } from "./walletActions";
+import { Connection, PublicKey, TransactionInstruction } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from "@solana/spl-token";
+import { swapPrepIxs, isNativeMint } from "./solPrep";
+import { ataBalanceOrStop } from "./balances";
+import { CPI_PRECOMPILE, evmPdaFor, evmSigner, buildEvmCalldata, type AccMeta } from "./walletActions";
 import { resolveGas } from "./gas";
+import { sendAndConfirm, markSetup } from "./txWait.mjs";
 import { getActiveSolWallet } from "./solWallet";
-import { decodePool, decodeTickArray, quoteClmmExactInSync, TICK_ARRAY_SIZE, type TickArrayView } from "./clmm-quote";
+import { signAndSendSolana } from "./solTx";
+import { decodePool, decodeTickArray, quoteClmmExactInSync, swapArrayStarts, type TickArrayView } from "./clmm-quote";
 import { tickArrayPdaFor } from "./clmm-create";
 import { type MyPool } from "./myPools";
 import { type TradeQuote } from "./myPoolTrade";
+import { sendWithTickArrayRetry } from "./clmmRetry.mjs";
 import type { ChainConfig } from "./chains/types";
 
 const TOKEN = TOKEN_PROGRAM_ID;
@@ -32,30 +36,30 @@ const swapDataClmm = (zeroForOne: boolean, amountIn: bigint, minOut: bigint, lim
 const rpc = (solanaRpc: string, method: string, params: unknown[]) =>
   fetch(solanaRpc, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then((r) => r.json());
 
-// Read the created CLMM pool + its walk-order tick arrays for `dir`. `zeroForOne`
-// = selling token0 (mint0 = registry mintA). Walk starts at the array holding the
-// current tick and steps in the swap direction (engine.rs validates arrays[0]).
+// Read the created CLMM pool and the tick arrays a swap in `dir` may read: the ones its bitmap
+// marks as holding an initialized tick, from the price outward, at most what one swap carries.
+// `zeroForOne` = selling token0 (mint0 = registry mintA). An array with its bit set whose
+// account is missing cannot happen (the program sets a bit only for an array it holds).
 async function readPoolAndArrays(solanaRpc: string, entry: MyPool, zeroForOne: boolean) {
   const conn = new Connection(solanaRpc, "confirmed");
   const program = new PublicKey(entry.program);
   const poolPk = new PublicKey(entry.pool);
   const info = await conn.getAccountInfo(poolPk);
-  if (!info) throw new Error("pool not found on-chain");
+  if (!info) throw new Error("pool not found");
   const pool = decodePool(info.data);
-  const span = TICK_ARRAY_SIZE * pool.tickSpacing;
-  const start = Math.floor(pool.currentTick / span) * span;
-  const starts = zeroForOne ? [start, start - span] : [start, start + span];
+  const starts = swapArrayStarts(pool, zeroForOne);
   const pdas = starts.map((s) => tickArrayPdaFor(program, poolPk, s)[0]);
-  const infos = (await rpc(solanaRpc, "getMultipleAccounts", [pdas.map((p) => p.toBase58()), { encoding: "base64" }])).result?.value ?? [];
+  const infos = pdas.length ? ((await rpc(solanaRpc, "getMultipleAccounts", [pdas.map((p) => p.toBase58()), { encoding: "base64" }])).result?.value ?? []) : [];
   const arrays: TickArrayView[] = [];
-  const arrayPdas: PublicKey[] = [];
+  const pdaByStart = new Map<number, PublicKey>();
   infos.forEach((acct: { data?: [string, string] } | null, i: number) => {
-    if (acct?.data?.[0]) { arrays.push(decodeTickArray(Buffer.from(acct.data[0], "base64"))); arrayPdas.push(pdas[i]); }
+    if (acct?.data?.[0]) { arrays.push(decodeTickArray(Buffer.from(acct.data[0], "base64"))); pdaByStart.set(starts[i], pdas[i]); }
   });
-  return { conn, program, poolPk, pool, arrays, arrayPdas };
+  return { conn, program, poolPk, pool, arrays, pdaByStart };
 }
 
 /** Quote a CLMM swap on a created pool. dir "AtoB" sells token0 (mintA).
+ *  A swap that would read more tick arrays than one transaction carries throws (the quote says so).
  *  A path holding more than MAX_CROSSINGS_PER_SWAP initialized ticks partial-
  *  fills on-chain — q.amountOut already reflects that cap (quoteClmmExactInSync
  *  mirrors it), so minOut sizes correctly off the CAPPED output, never the
@@ -71,10 +75,26 @@ export async function quoteClmmMyPool(chain: ChainConfig, entry: MyPool, dir: "A
   };
 }
 
-/** Execute a CLMM swap on a created pool. Returns the tx signature/hash. */
-export async function tradeClmmMyPool(chain: ChainConfig, entry: MyPool, lane: "solana" | "evm", walletAddr: string, dir: "AtoB" | "BtoA", amountIn: bigint, minOut: bigint): Promise<string> {
+/** Execute a CLMM swap on a created pool. Returns the tx signature/hash.
+ *  A swap refused with InvalidTickArraySequence (a tick array it now needs was created after the quote) is re-read, re-quoted and rebuilt once, keeping minOut. */
+export async function tradeClmmMyPool(chain: ChainConfig, entry: MyPool, lane: "solana" | "evm", walletAddr: string, dir: "AtoB" | "BtoA", amountIn: bigint, minOut: bigint, _opts?: { onSetupLanded?: () => void }): Promise<string> {
   const zeroForOne = dir === "AtoB";
-  const { conn, program, poolPk, arrayPdas } = await readPoolAndArrays(chain.solanaRpc, entry, zeroForOne);
+  const prepare = async () => {
+    const read = await readPoolAndArrays(chain.solanaRpc, entry, zeroForOne);
+    // The accounts the program reads for this amount, from the quote over the same pool and arrays.
+    const q = quoteClmmExactInSync(read.pool, read.arrays, zeroForOne, amountIn);
+    return { ...read, arraysUsed: q.arraysUsed, amountOut: q.amountOut };
+  };
+  return sendWithTickArrayRetry({
+    clmmProgram: entry.program, minOut, prepare,
+    send: (p: Prepared) => sendSwap(chain, entry, lane, walletAddr, zeroForOne, amountIn, minOut, p),
+  });
+}
+
+type Prepared = Awaited<ReturnType<typeof readPoolAndArrays>> & { arraysUsed: number[] };
+
+async function sendSwap(chain: ChainConfig, entry: MyPool, lane: "solana" | "evm", walletAddr: string, zeroForOne: boolean, amountIn: bigint, minOut: bigint, { conn, program, poolPk, arraysUsed, pdaByStart }: Prepared): Promise<string> {
+  const arrayPdas = arraysUsed.map((s) => pdaByStart.get(s)!);
   const mint0 = new PublicKey(entry.mintA), mint1 = new PublicKey(entry.mintB);
   const vault0 = new PublicKey(entry.vaultA), vault1 = new PublicKey(entry.vaultB);
   const [srcMint, dstMint] = zeroForOne ? [mint0, mint1] : [mint1, mint0];
@@ -93,25 +113,16 @@ export async function tradeClmmMyPool(chain: ChainConfig, entry: MyPool, lane: "
     const user = new PublicKey(walletAddr);
     const src = getAssociatedTokenAddressSync(srcMint, user, true, TOKEN);
     const dst = getAssociatedTokenAddressSync(dstMint, user, true, TOKEN);
-    const ixs: TransactionInstruction[] = [];
-    if (!(await conn.getAccountInfo(dst))) ixs.push(createAssociatedTokenAccountIdempotentInstruction(user, dst, user, dstMint, TOKEN));
-    ixs.push(new TransactionInstruction({ programId: program, keys: buildAccounts(user, src, dst), data }));
-    const { blockhash } = (await rpc(chain.solanaRpc, "getLatestBlockhash", [{ commitment: "confirmed" }])).result.value;
-    const tx = new Transaction({ recentBlockhash: blockhash, feePayer: user });
-    // CLMM swaps run close to (past, at real-price ticks) the 200K default CU.
-    tx.add(ComputeBudgetProgram.setComputeUnitLimit({ units: 600_000 }));
-    for (const ix of ixs) tx.add(ix);
-    const signed = await sol.signTransaction(tx);
-    const send = await rpc(chain.solanaRpc, "sendTransaction", [signed.serialize().toString("base64"), { encoding: "base64", preflightCommitment: "confirmed" }]);
-    if (send.error) throw new Error(send.error.message || JSON.stringify(send.error));
-    const sig = send.result as string;
-    for (let i = 0; i < 12; i++) {
-      await new Promise((r) => setTimeout(r, 2500));
-      const st = (await rpc(chain.solanaRpc, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }])).result?.value?.[0];
-      if (st?.err) throw new Error(`transaction failed: ${JSON.stringify(st.err)}`);
-      if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") return sig;
-    }
-    throw new Error("transaction not confirmed in time");
+    // As the swap card and the constant-product inline trade: ensure the destination account (and the source one when it is wSOL), wrap plain SOL for a
+    // native input sized to the amount in, and close the wSOL account last after a native input or output.
+    const { pre, post } = swapPrepIxs({
+      owner: user, srcMint, dstMint, spend: amountIn,
+      srcBalance: isNativeMint(srcMint) ? await ataBalanceOrStop(chain.solanaRpc, src) : null,
+    });
+    const swap = new TransactionInstruction({ programId: program, keys: buildAccounts(user, src, dst), data });
+    // CLMM swaps run well past 200K CU at real-price ticks — the v1 transport
+    // simulates the exact swap and requests the measured need + 20%.
+    return signAndSendSolana({ solanaRpc: chain.solanaRpc, cluster: chain.solanaCluster, feePayer: user, ixs: [...pre, swap, ...post] });
   }
 
   // EVM: direct-CPI (owner = external_auth PDA, auto-signed).
@@ -119,14 +130,11 @@ export async function tradeClmmMyPool(chain: ChainConfig, entry: MyPool, lane: "
   const owner = evmPdaFor(walletAddr, chain.romeEvmProgramId);
   const src = getAssociatedTokenAddressSync(srcMint, owner, true, TOKEN);
   const dst = getAssociatedTokenAddressSync(dstMint, owner, true, TOKEN);
-  const provider = new ethers.BrowserProvider(window.ethereum, { chainId: Number(chain.chainId), name: chain.name.toLowerCase() });
-  const signer = await provider.getSigner();
+  const signer = await evmSigner(chain);
   const send = async (to: string, d: string) => {
     const g = await resolveGas({ from: walletAddr, to, data: d }, chain.evmRpc);
-    const tx = await signer.sendTransaction({ to, data: d, type: 2, value: 0n, ...g });
-    await tx.wait(1);
-    return tx.hash;
+    return sendAndConfirm(signer, { to, data: d, type: 2, value: 0n, ...g }, chain.evmRpc);
   };
-  if (!(await conn.getAccountInfo(dst))) await send(HELPER, HELPER_IFACE.encodeFunctionData("create_ata", [walletAddr, b32(dstMint)]));
+  if (!(await conn.getAccountInfo(dst))) await send(HELPER, HELPER_IFACE.encodeFunctionData("create_ata", [walletAddr, b32(dstMint)])).catch((e) => { throw markSetup(e); });
   return send(CPI_PRECOMPILE, buildEvmCalldata(buildAccounts(owner, src, dst), data, program));
 }

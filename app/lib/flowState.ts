@@ -20,7 +20,9 @@ export interface FlowStep {
 }
 
 export type FlowLane = "evm" | "sol";
-export type FlowPhase = "idle" | "running" | "success" | "error";
+/** confirming = the transaction was sent and we stopped waiting: it may still
+ *  land, so it is neither success nor failure. */
+export type FlowPhase = "idle" | "running" | "confirming" | "success" | "error";
 
 export interface FlowState {
   /** idle = look-ahead only; running = executing; success/error = terminal. */
@@ -34,7 +36,7 @@ export interface FlowState {
   needsApproval: boolean;
   txHash?: string;
   explorer?: string;
-  /** Failure/cancel message (already humanized). */
+  /** Failure/cancel message, or the still-confirming message (already humanized). */
   note?: string;
 }
 
@@ -88,6 +90,12 @@ export function succeedFlow(f: FlowState, txHash: string, explorer?: string): Fl
     explorer,
     steps: f.steps?.map((s) => (s.state === "skipped" ? s : { ...s, state: "done" as const })) ?? null,
   };
+}
+
+/** The transaction was sent but did not confirm in time. Keeps the steps as
+ *  they are (nothing is claimed done or failed) and carries the hash + link. */
+export function confirmingFlow(f: FlowState, txHash: string, explorer?: string, note?: string): FlowState {
+  return { ...f, phase: "confirming", txHash, explorer, note };
 }
 
 /** Terminal failure: the active step fails, the rest stay put, the note lands. */

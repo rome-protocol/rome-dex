@@ -1,33 +1,24 @@
 "use client";
 
 import SwapCard from "@/components/SwapCard";
-import LegStrip from "@/components/LegStrip";
+import SwapLead from "@/components/SwapLead";
 import { SwapFlowProvider } from "@/components/SwapFlow";
-import { useActiveChain } from "@/lib/chains/store";
-import { poolSymbols } from "@/lib/walletActions";
+import { useFeatureStatus } from "@/components/Features";
 
+// The swap screen is the card, nothing else (keep it
+// simple, like Orca). What the trade will do — signatures, approval, receipt —
+// shows INSIDE the card once there is a quote (LegStrip, inline).
 export default function SwapScreen() {
-  const { chain } = useActiveChain();
-  const syms = chain ? poolSymbols(chain) : { A: "A", B: "B" };
-  const symIn = syms.A;
-  const symOut = syms.B;
+  const swap = useFeatureStatus("swap");
+  if (swap === "pending") return <div className="wrap page" />;
+  if (swap === "off") return <div className="wrap page"><p className="sub" data-testid="swap-closed">Trading is not open yet.</p></div>;
   return (
     <div className="wrap page">
       <SwapFlowProvider>
-      <div className="swap-stage">
-        <div className="swap-stage-head">
-          <div className="eyebrow">Swap on Rome</div>
-          <h1 className="swap-stage-title">
-            Trade from <span className="e">EVM</span> or <span className="s">Solana</span>. One state, one pool.
-          </h1>
-        </div>
-        <div className="swap-cols">
+        <div className="swap-stage">
+          <SwapLead />
           <SwapCard />
-          <div className="leg-strip">
-            <LegStrip tokenIn={symIn} tokenOut={symOut} tier="0.30%" />
-          </div>
         </div>
-      </div>
       </SwapFlowProvider>
     </div>
   );

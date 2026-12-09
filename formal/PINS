@@ -1,0 +1,3 @@
+# The vector file the Lean model writes and the program's test replays, by SHA-256. Plain key=value, read by formal/check.sh. A change of the model that changes
+# the file changes this line, and the replay test in program/ runs against the new file.
+LEAN_FEES_VECTORS_SHA256=01c65a3b1cbc421949538d47b9de58e9280b80d577ddeca64991d8f345729d50

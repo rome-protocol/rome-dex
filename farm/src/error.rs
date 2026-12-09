@@ -38,6 +38,11 @@ pub enum FarmError {
     /// The requested emission rate exceeds `MAX_REWARD_PER_SECOND`.
     #[error("Reward rate too high")]
     RewardRateTooHigh,
+    /// `InitUserStake`: the target PDA is not an empty, system-owned account
+    /// (foreign owner, or data already present). Lamports alone never make
+    /// a target incompatible — a pre-funded PDA is topped up and adopted.
+    #[error("Target account is not an empty system-owned account")]
+    IncompatibleTarget,
 }
 
 impl From<FarmError> for ProgramError {

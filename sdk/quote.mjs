@@ -7,7 +7,15 @@
 /// Default fee config of the live pool: trade 0.25% + owner 0.05%.
 export const POOL_FEES = { tradeNum: 25n, tradeDen: 10_000n, ownerNum: 5n, ownerDen: 10_000n };
 
+/// LP units counted in every LP computation but never minted (program `MINIMUM_LP_SUPPLY`, the
+/// virtual lock set at CreatePool). The LP mint's supply is therefore this much BELOW the supply the
+/// program prices deposits and withdrawals on.
+export const MINIMUM_LP_SUPPLY = 1_000n;
+
 const B = (v) => BigInt(v);
+
+/// The supply the program prices LP on: the LP mint's supply plus the virtual lock.
+export const effectiveLpSupply = (mintSupply) => B(mintSupply) + MINIMUM_LP_SUPPLY;
 const ceilDiv = (a, b) => (a + b - 1n) / b; // matches spl-math CheckedCeilDiv quotient
 
 // fees.rs::calculate_fee — floor, with a minimum fee of 1 when a rate applies.
@@ -29,7 +37,9 @@ function preTradingFeeAmount(post, f) {
   const { tradeNum, tradeDen, ownerNum, ownerDen } = f;
   if (tradeNum === 0n || tradeDen === 0n) return preFeeAmount(post, ownerNum, ownerDen);
   if (ownerNum === 0n || ownerDen === 0n) return preFeeAmount(post, tradeNum, tradeDen);
-  return preFeeAmount(post, tradeNum * ownerDen + ownerNum * tradeDen, tradeDen * ownerDen);
+  const s = preFeeAmount(post, tradeNum * ownerDen + ownerNum * tradeDen, tradeDen * ownerDen);
+  // Each fee is at least 1 (calcFee).
+  return s === 0n || s >= post + 2n ? s : post + 2n;
 }
 
 /// Exact-in: given an input amount, how much output the pool delivers.
@@ -41,6 +51,11 @@ export function quoteExactIn({ amountIn, reserveIn, reserveOut, fees = POOL_FEES
   const inLessFees = amountIn - tradeFee - ownerFee;
   const invariant = reserveIn * reserveOut;
   const newSrc = reserveIn + inLessFees;
+  // The program refuses (None) when the fees eat the whole input or when invariant < newSrc (checked_ceil_div's
+  // dust guard); the output is then nothing, never a fill.
+  if (inLessFees <= 0n || invariant < newSrc) {
+    return { amountOut: 0n, amountIn, tradeFee, ownerFee, feePaid: tradeFee + ownerFee, price: 0 };
+  }
   const newDst = ceilDiv(invariant, newSrc);
   const amountOut = reserveOut - newDst;
   const price = amountIn === 0n ? 0 : Number(amountOut) / Number(amountIn);
@@ -87,8 +102,10 @@ export function quoteRoute({ amountIn, hops }) {
 /// trading-tokens UP, we shave a 2-unit safety margin so the on-chain deposit
 /// never needs more B than the swap produced. LP minted on-chain == lpTokens
 /// exactly (DepositAllTokenTypes mints exactly the requested pool amount).
-export function quoteZap({ amountIn, reserveA, reserveB, lpSupply, fees = POOL_FEES }) {
-  amountIn = B(amountIn); reserveA = B(reserveA); reserveB = B(reserveB); lpSupply = B(lpSupply);
+/// `mintSupply` is the LP mint's on-chain supply (the virtual lock is added here).
+export function quoteZap({ amountIn, reserveA, reserveB, mintSupply, fees = POOL_FEES }) {
+  amountIn = B(amountIn); reserveA = B(reserveA); reserveB = B(reserveB);
+  const lpSupply = effectiveLpSupply(mintSupply);
   const swapAmount = amountIn / 2n; // swap half of A into B
   const sw = quoteExactIn({ amountIn: swapAmount, reserveIn: reserveA, reserveOut: reserveB, fees });
   const bOut = sw.amountOut;
@@ -108,7 +125,7 @@ export function spotPrice({ reserveIn, reserveOut }) {
   return Number(B(reserveOut)) / Number(B(reserveIn));
 }
 
-// ---- fee-tier-aware best-price selection (Phase 3) ----
+// ---- fee-tier-aware best-price selection ----
 
 /// Standard fee-tier convention (Orca/Raydium-class). Each entry is the `fees`
 /// struct passed to the on-chain Initialize. `tradeNum/tradeDen` is the LP trade

@@ -4,7 +4,9 @@
 import { NextResponse } from "next/server";
 import { poolState } from "@/lib/chain";
 import { resolveChain } from "@/lib/chains/server.mjs";
+import { errorResponse } from "@/lib/server/apiError";
 import { quoteExactIn, quoteExactOut, spotPrice } from "@/lib/quote";
+import { instrumentRoute } from "@/lib/server/appMetrics.mjs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,7 +14,7 @@ export const dynamic = "force-dynamic";
 // GET /api/quote?amountIn=1000000&dir=AtoB   → exact-in quote
 // GET /api/quote?amountOut=500000000&dir=AtoB → exact-out quote
 // dir: "AtoB" (default) or "BtoA"
-export async function GET(req: Request) {
+async function get(req: Request) {
   try {
     const url = new URL(req.url);
     const dir = url.searchParams.get("dir") ?? "AtoB";
@@ -74,6 +76,7 @@ export async function GET(req: Request) {
     return NextResponse.json({
       dir,
       spotPrice: spot,
+      snapshotAgeMs: state.snapshotAgeMs,
       reserveA: state.reserveA,
       reserveB: state.reserveB,
       decimalsA: state.decimalsA,
@@ -81,7 +84,9 @@ export async function GET(req: Request) {
       exactIn,
       exactOut,
     });
-  } catch (e: any) {
-    return NextResponse.json({ error: String(e?.message || e) }, { status: 500 });
+  } catch (e: unknown) {
+    return errorResponse(e);
   }
 }
+
+export const GET = instrumentRoute("/api/quote", get);

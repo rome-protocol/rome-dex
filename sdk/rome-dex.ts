@@ -35,8 +35,8 @@ const SystemProgramId = SystemProgram.programId;
 // -----------------------------------------------------------------------------
 
 /// Rome EVM program (devnet primary, hosts Hadrian 200010). Source of the
-/// `external_auth` PDA for the EVM lane. Canonical in rome-protocol/registry
-/// programs/index.json#primary[devnet] — mirrored here for the stub only.
+/// `external_auth` PDA for the EVM lane. Canonical in the chain registry
+/// (the primary devnet program) — mirrored here for the stub only.
 export const ROME_EVM_PROGRAM = new PublicKey(
   'RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf',
 );
@@ -56,7 +56,7 @@ export const ASSOCIATED_TOKEN_PROGRAM = new PublicKey(
 
 /// EVM CPI precompile — every Rome EVM network. An EVM tx whose `to` is this
 /// address is interpreted as `invoke(bytes32 program, AccountMeta[], bytes)`
-/// and routed into Solana.
+/// and routed into Solana (see cardo/lib/cpi-precompile.ts).
 export const CPI_PRECOMPILE = '0xFF00000000000000000000000000000000000008' as const;
 
 // -----------------------------------------------------------------------------
@@ -111,7 +111,7 @@ export const POOL: RomeDexPool = {
 //
 // Cross-lane AccountMeta. Field order matches the CPI precompile's
 // ICrossProgramInvocation.AccountMeta { pubkey, is_signer, is_writable }
-// (the CPI precompile ABI) AND Solana's AccountMeta. We carry the pubkey
+// (cardo/lib/cpi-precompile.ts) AND Solana's AccountMeta. We carry the pubkey
 // as a web3.js PublicKey internally and project to the lane-specific shape.
 // -----------------------------------------------------------------------------
 
@@ -157,7 +157,8 @@ export function authorityFromEvm(evmAddress: `0x${string}`): Authority {
 // -----------------------------------------------------------------------------
 
 /// Rome `external_auth` PDA for an EVM EOA. Mirrors the derivation Rome uses
-/// when auto-signing at the CPI precompile:
+/// when auto-signing at the CPI precompile, as cardo's lib/cpi-precompile.ts
+/// documents:
 ///   PDA(["EXTERNAL_AUTHORITY", eoaBytes20], ROME_EVM_PROGRAM)
 export function deriveRomeUserPda(evmAddress: `0x${string}`): PublicKey {
   const eoaBytes = Buffer.from(evmAddress.slice(2), 'hex'); // 20 bytes
@@ -216,6 +217,8 @@ const TAG = {
   AcceptAdmin: 11,
   CollectProtocolFees: 12,
   SetPoolCreation: 13,
+  SetCreateFee: 14,
+  CollectCreateFees: 15,
 } as const;
 
 const u64le = (v: bigint | number): Buffer => {
@@ -268,9 +271,9 @@ export type BuildSwapParams = {
   userAtas: UserAtas;
   amounts: { amountIn: bigint; minimumAmountOut: bigint };
   /// Program to target. Defaults to `ROME_DEX_PROGRAM` (still the all-zero
-  /// placeholder until post-deploy) — the genesis/admin SDK builders and any
+  /// placeholder until post-deploy) — the dress-rehearsal harness and any
   /// caller targeting a non-default deployment (e.g. the throwaway
-  /// test program id) pass this explicitly. Threaded through
+  /// devnet-rehearsal program id) pass this explicitly. Threaded through
   /// `deriveSwapAuthority` and the returned `program:` field.
   programId?: PublicKey;
 };
@@ -448,7 +451,7 @@ export type BuildRemoveLiquidityParams = {
 ///
 /// Account order — SwapInstruction::WithdrawAllTokenTypes
 /// (instruction.rs:215-229, withdraw_all_token_types() builder): 14 metas —
-/// v2 has no fee account slot (D8: protocol fees are SwapV2 counters, not a
+/// v2 has no fee account slot (protocol fees are SwapV2 counters, not a
 /// spendable account), everything after it shifts down one vs. v1.
 ///   0.  [] Token-swap
 ///   1.  [] swap authority
@@ -573,12 +576,12 @@ export function buildCollectProtocolFees(p: BuildCollectProtocolFeesParams): Rom
 }
 
 // -----------------------------------------------------------------------------
-// Genesis / admin builders.
+// Genesis / admin builders (dress rehearsal).
 //
 // Unlike the hot-path builders above, these take `programId` EXPLICITLY (no
 // default to `ROME_DEX_PROGRAM`) — that constant is still the all-zero
 // placeholder, and a genesis/admin instruction silently targeting it would
-// be a real hazard, not a convenience default. The genesis ceremony
+// be a real hazard, not a convenience default. The dress-rehearsal ceremony
 // and any real deploy always know their program id up front.
 // -----------------------------------------------------------------------------
 
@@ -590,7 +593,7 @@ const packBytes = (tag: number, ...parts: Buffer[]): `0x${string}` =>
   `0x${Buffer.concat([Buffer.from([tag]), ...parts]).toString('hex')}`;
 
 /// `Fees` wire shape — 8 u64 LE fields, mirroring
-/// `program/src/curve/fees.rs`.
+/// `program/src/curve/fees.rs` and the genesis codec's `encodeFees`.
 /// `ownerWithdrawFee*`/`hostFee*` default to 0n — no curated tier ever sets
 /// them, but the on-chain layout is a fixed 64 bytes so they must still be
 /// emitted.
@@ -606,7 +609,7 @@ export type FeesInput = {
 };
 
 /// Encode a `Fees` struct — matches `program/src/instruction.rs`'s pack arm
-/// for `CreatePool` field order.
+/// for `CreatePool` and the genesis codec's `encodeFees` field order.
 export function encodeFees(f: FeesInput): Buffer {
   return Buffer.concat([
     u64le(f.tradeFeeNumerator),
@@ -622,14 +625,26 @@ export function encodeFees(f: FeesInput): Buffer {
 
 /// `curve_type` byte (0 = ConstantProduct) + 32-byte all-zero calculator
 /// region — the only curve genesis ever creates. Matches
-/// `harness/createPoolLib.mjs::CURVE_CONSTANT_PRODUCT`.
+/// the genesis tooling's constant-product curve.
 export const CURVE_CONSTANT_PRODUCT: Buffer = Buffer.concat([Buffer.from([0]), Buffer.alloc(32)]);
 
+/// `CreatePool` refuses unless `mint_a < mint_b`, compared bytewise over the 32 pubkey bytes (the
+/// Raydium CPMM rule), so each (pair, fee tier) has ONE canonical pool address. Every deriver and
+/// builder here sorts through this, so a caller can pass the pair in display order and never hit the
+/// on-chain refusal. Equal mints are left alone (the program refuses them as `RepeatedMint`).
+export function sortMints(
+  mintA: PublicKey,
+  mintB: PublicKey,
+): { mintA: PublicKey; mintB: PublicKey; swapped: boolean } {
+  const swapped = Buffer.compare(mintA.toBuffer(), mintB.toBuffer()) > 0;
+  return { mintA: swapped ? mintB : mintA, mintB: swapped ? mintA : mintB, swapped };
+}
+
 /// Every PDA `CreatePool` needs, derived the SAME way as
-/// `harness/createPoolLib.mjs::resolveCreatePool` (the on-chain-proven
+/// the genesis tooling's `resolveCreatePool` (the on-chain-proven
 /// derivation) — reimplemented here (not imported) so the SDK has no
-/// dependency on the harness package; the byte/meta-order pin tests
-/// (`harness/rome-dex-sdk.test.mjs`) assert the two never drift apart.
+/// dependency on the genesis tooling; the byte/meta-order pin tests
+/// assert the two never drift apart.
 export function deriveCreatePoolAddresses(
   mintA: PublicKey,
   mintB: PublicKey,
@@ -644,8 +659,10 @@ export function deriveCreatePoolAddresses(
 } {
   const feeBpsBuf = Buffer.alloc(2);
   feeBpsBuf.writeUInt16LE(feeBps);
+  // The pool is seeded with the SORTED pair, whatever order the caller passes.
+  const sorted = sortMints(mintA, mintB);
   const [pool, poolBump] = PublicKey.findProgramAddressSync(
-    [Buffer.from('cp_pool'), mintA.toBuffer(), mintB.toBuffer(), feeBpsBuf],
+    [Buffer.from('cp_pool'), sorted.mintA.toBuffer(), sorted.mintB.toBuffer(), feeBpsBuf],
     programId,
   );
   const swapAuthority = deriveSwapAuthority(pool, programId);
@@ -663,33 +680,65 @@ export function deriveCreatePoolAddresses(
 
 export type BuildCreatePoolParams = {
   programId: PublicKey;
-  /// Creator/payer — a Solana wallet, or an EVM user's `external_auth` PDA
-  /// (CPI-precompile-signed). Under `pool_creation_mode` 0 this must equal
-  /// `config.admin`.
+  /// Creator/payer AND seed-transfer authority — a Solana wallet, or an EVM
+  /// user's `external_auth` PDA (CPI-precompile-signed). Under
+  /// `pool_creation_mode` 0 this must equal `config.admin`.
   payer: PublicKey;
   mintA: PublicKey;
   mintB: PublicKey;
   feeBps: number;
   fees: FeesInput;
-  /// Authority PDA's pre-created + pre-funded ATAs for mintA/mintB. The
-  /// program does not create these — the caller must, before this
-  /// instruction runs.
+  /// Authority PDA's pre-created, EMPTY ATAs for mintA/mintB. The program
+  /// does not create these — the caller must, before this instruction runs.
+  /// It DOES fund them: `seedA`/`seedB` move from `sourceA`/`sourceB` into
+  /// the vaults inside the instruction.
   vaultA: PublicKey;
   vaultB: PublicKey;
+  /// The payer's token accounts for mintA/mintB the seed is pulled from.
+  sourceA: PublicKey;
+  sourceB: PublicKey;
+  /// Exact seed amounts (raw units), both > 0.
+  seedA: bigint;
+  seedB: bigint;
+  /// Pool (LP) token program. Defaults to classic SPL.
   tokenProgram?: PublicKey;
+  /// Token program owning mint A / mint B (classic SPL or Token-2022).
+  /// Default: `tokenProgram`.
+  tokenProgramA?: PublicKey;
+  tokenProgramB?: PublicKey;
+  /// Most the payer accepts as the creation fee, in lamports. Absent = no bound (116-byte data).
+  maxCreateFeeLamports?: bigint;
 };
 
-/// Build a CreatePool instruction (tag 7). Account order — 12 metas,
-/// `harness/createPoolLib.mjs::buildCreatePoolIx` field-for-field (that
-/// builder is the on-chain-proven producer; pinned by
-/// `harness/rome-dex-sdk.test.mjs`):
+/// Build a CreatePool instruction (tag 7). Account order — 16 metas,
+/// the genesis tooling's `buildCreatePoolIx` field-for-field (that
+/// builder is the on-chain-proven producer; pinned by tests):
 ///   0. [signer,w] payer   1. [w] pool   2. [] pool authority
 ///   3. [] mint A   4. [] mint B   5. [w] vault A   6. [w] vault B
 ///   7. [w] LP mint   8. [w] destination LP account
-///   9. [] token program   10. [] system program   11. [] config PDA
-export function buildCreatePool(p: BuildCreatePoolParams): RomeDexInstruction {
-  const tokenProgram = p.tokenProgram ?? SPL_TOKEN_PROGRAM;
-  const { pool, poolBump, swapAuthority, lpMint, lpBump, dest, config } =
+///   9. [] pool token program   10. [] system program   11. [w] config PDA (the creation fee is paid into it)
+///   12. [w] payer's source A   13. [w] payer's source B
+///   14. [] token program of mint A   15. [] token program of mint B
+/// Data: `[7][fee_bps u16][seed_a u64][seed_b u64][fees(64)][curve(33)][max_fee u64, optional]`
+/// — no bumps (the program derives every PDA canonically).
+export function buildCreatePool(params: BuildCreatePoolParams): RomeDexInstruction {
+  if (params.seedA <= 0n || params.seedB <= 0n) throw new Error('buildCreatePool: both seeds must be > 0');
+  // The program needs mint A < mint B. When the caller passed the higher mint first, exchange every
+  // A/B pair together so the seeds, vaults, sources and token programs stay with their mints.
+  const tokenProgram = params.tokenProgram ?? SPL_TOKEN_PROGRAM;
+  const tokenProgramA = params.tokenProgramA ?? tokenProgram;
+  const tokenProgramB = params.tokenProgramB ?? tokenProgram;
+  const p: BuildCreatePoolParams = sortMints(params.mintA, params.mintB).swapped
+    ? {
+        ...params,
+        mintA: params.mintB, mintB: params.mintA,
+        vaultA: params.vaultB, vaultB: params.vaultA,
+        sourceA: params.sourceB, sourceB: params.sourceA,
+        seedA: params.seedB, seedB: params.seedA,
+        tokenProgramA: tokenProgramB, tokenProgramB: tokenProgramA,
+      }
+    : { ...params, tokenProgramA, tokenProgramB };
+  const { pool, swapAuthority, lpMint, dest, config } =
     deriveCreatePoolAddresses(p.mintA, p.mintB, p.feeBps, p.programId);
 
   const accounts: AccountMeta[] = [
@@ -704,7 +753,11 @@ export function buildCreatePool(p: BuildCreatePoolParams): RomeDexInstruction {
     rw(dest), // 8
     ro(tokenProgram), // 9
     ro(SystemProgramId), // 10
-    ro(config), // 11
+    rw(config), // 11 (writable: the pool creation fee is paid into it)
+    rw(p.sourceA), // 12
+    rw(p.sourceB), // 13
+    ro(p.tokenProgramA ?? tokenProgram), // 14
+    ro(p.tokenProgramB ?? tokenProgram), // 15
   ];
 
   const feeBpsBuf = Buffer.alloc(2);
@@ -712,9 +765,11 @@ export function buildCreatePool(p: BuildCreatePoolParams): RomeDexInstruction {
   const data = packBytes(
     TAG.CreatePool,
     feeBpsBuf,
-    Buffer.from([poolBump, lpBump]),
+    u64le(p.seedA),
+    u64le(p.seedB),
     encodeFees(p.fees),
     CURVE_CONSTANT_PRODUCT,
+    ...(p.maxCreateFeeLamports === undefined ? [] : [u64le(p.maxCreateFeeLamports)]),
   );
 
   return { program: p.programId, accounts, data };
@@ -733,8 +788,8 @@ export type BuildInitializeConfigParams = {
 };
 
 /// Build an InitializeConfig instruction (tag 8) — one-shot, upgrade-
-/// authority-gated. Account order mirrors the on-chain ix
-/// (`instruction.rs::initialize_config`):
+/// authority-gated. Account order mirrors the ceremony's own ix
+/// and `instruction.rs::initialize_config`:
 ///   0. [signer,w] payer   1. [signer] upgrade authority
 ///   2. [w] config PDA   3. [] ProgramData   4. [] system program
 export function buildInitializeConfig(p: BuildInitializeConfigParams): RomeDexInstruction {
@@ -818,6 +873,43 @@ export function buildSetPoolCreation(p: BuildSetPoolCreationParams): RomeDexInst
   return { program: p.programId, accounts, data };
 }
 
+export type BuildSetCreateFeeParams = {
+  programId: PublicKey;
+  admin: PublicKey;
+  /// Pool creation fee in lamports; 0 turns it off.
+  createFeeLamports: bigint | number;
+  config?: PublicKey;
+};
+
+/// Build a SetCreateFee instruction (tag 14), admin-only. Grows a 98-byte config to 106 bytes (the admin pays
+/// the rent difference). `0. [w] config  1. [signer,w] admin  2. [] system program`.
+export function buildSetCreateFee(p: BuildSetCreateFeeParams): RomeDexInstruction {
+  const config = p.config ?? deriveConfigPda(p.programId);
+  const accounts: AccountMeta[] = [
+    rw(config),
+    { pubkey: p.admin, isSigner: true, isWritable: true },
+    ro(SystemProgramId),
+  ];
+  const data = packBytes(TAG.SetCreateFee, u64le(p.createFeeLamports));
+  return { program: p.programId, accounts, data };
+}
+
+export type BuildCollectCreateFeesParams = {
+  programId: PublicKey;
+  /// Must equal config.treasury.
+  treasury: PublicKey;
+  config?: PublicKey;
+};
+
+/// Build a CollectCreateFees instruction (tag 15), permissionless, no payload: moves the config's lamports above its
+/// rent floor to config.treasury. `0. [w] config  1. [w] treasury`.
+export function buildCollectCreateFees(p: BuildCollectCreateFeesParams): RomeDexInstruction {
+  const config = p.config ?? deriveConfigPda(p.programId);
+  const accounts: AccountMeta[] = [rw(config), rw(p.treasury)];
+  const data = packBytes(TAG.CollectCreateFees);
+  return { program: p.programId, accounts, data };
+}
+
 // -----------------------------------------------------------------------------
 // Lane projections — turn one RomeDexInstruction into a lane-native shape.
 // -----------------------------------------------------------------------------
@@ -827,7 +919,7 @@ const pkToBytes32Hex = (pk: PublicKey): `0x${string}` =>
 
 /// EVM lane: arguments for `CPI.invoke(bytes32 program, AccountMeta[], bytes)`.
 /// AccountMeta field order = { pubkey, is_signer, is_writable }, matching
-/// the CPI precompile's CPI_INVOKE_ABI. Encode with the CPI_INVOKE_ABI
+/// cardo/lib/cpi-precompile.ts CPI_INVOKE_ABI. Encode with the CPI_INVOKE_ABI
 /// on the caller side (viem/ethers) and send to CPI_PRECOMPILE.
 export function toCpiInvokeArgs(ix: RomeDexInstruction): {
   program_id: `0x${string}`;

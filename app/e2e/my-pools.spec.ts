@@ -3,7 +3,7 @@
  * Exercises add / list / dedup / remove against an in-memory store, so the
  * created-pools-on-/pools feature can't silently regress its storage contract.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 import { addMyPool, listMyPools, removeMyPool, type MyPool } from "../lib/myPools";
 
 function fakeStore() {

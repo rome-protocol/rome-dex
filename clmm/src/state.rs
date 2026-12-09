@@ -1,13 +1,8 @@
-//! Program state: `Pool`, `Position`, and tick-array accounts, plus the
-//! tick-level bookkeeping (`Tick::update` / `Tick::cross`) the swap engine and
-//! liquidity instructions rest on.
+//! Account layouts (fixed-width little-endian) and tick bookkeeping.
 //!
-//! Layouts are fixed-width little-endian (arrayref pack/unpack, orders-program
-//! style). Ticks live in fixed-size TICK ARRAYS of [`TICK_ARRAY_SIZE`] spacing-
-//! aligned slots — PDA `[b"tick_array", pool, start_tick_index_le]` — accessed
-//! in place through byte offsets ([`get_tick`] / [`set_tick`]) so the exact
-//! same code path runs on host tests and on-chain. A tick is *initialized* iff
-//! `liquidity_gross != 0`; there is no separate flag.
+//! Ticks live in tick arrays of [`TICK_ARRAY_SIZE`] slots, read and written in place by byte offset.
+//! A tick is initialized iff `liquidity_gross != 0`. The pool keeps a bitmap of the tick arrays that hold
+//! at least one initialized tick, so a swap passes over arrays that hold none without their accounts.
 
 use {
     crate::{
@@ -29,56 +24,90 @@ pub const TICK_ARRAY_SEED: &[u8] = b"tick_array";
 /// PDA seed prefix for a position: `[b"position", pool, owner, lower_le, upper_le]`.
 pub const POSITION_SEED: &[u8] = b"position";
 
+/// Smallest tick spacing of any pool tier; it sets the bitmap size.
+pub const MIN_TIER_SPACING: u16 = 8;
+/// Bytes of the tick-array bitmap: one bit per array start in `[MIN_TICK, MAX_TICK]` at [`MIN_TIER_SPACING`].
+pub const BITMAP_LEN: usize = tick_array_count(MIN_TIER_SPACING).div_ceil(8);
 /// Serialized length of a [`Pool`] account.
-pub const POOL_LEN: usize = 204;
+pub const POOL_LEN: usize = 220 + BITMAP_LEN;
 /// Serialized length of a [`Position`] account.
 pub const POSITION_LEN: usize = 138;
-/// Serialized length of one [`Tick`] inside a tick array.
+/// Serialized length of one [`Tick`].
 pub const TICK_LEN: usize = 64;
-/// Spacing-aligned tick slots per tick array (Orca geometry).
+/// Tick slots per tick array.
 pub const TICK_ARRAY_SIZE: usize = 88;
-/// Header bytes of a tick-array account before the tick slots.
+/// Header bytes before the tick slots.
 pub const TICK_ARRAY_HEADER_LEN: usize = 38;
 /// Serialized length of a tick-array account.
 pub const TICK_ARRAY_LEN: usize = TICK_ARRAY_HEADER_LEN + TICK_ARRAY_SIZE * TICK_LEN;
 
-/// A concentrated-liquidity pool over an ordered SPL mint pair
-/// (`mint_0 < mint_1`; price = token1/token0). The pool PDA owns both vaults
-/// and signs vault transfers via `invoke_signed`.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Number of tick arrays whose start lies in `[MIN_TICK, MAX_TICK]` at `tick_spacing`.
+pub const fn tick_array_count(tick_spacing: u16) -> usize {
+    let span = TICK_ARRAY_SIZE as i32 * tick_spacing as i32;
+    ((MAX_TICK.div_euclid(span) - MIN_TICK.div_euclid(span)) + 1) as usize
+}
+
+/// A pool over an ordered mint pair (`mint_0 < mint_1`, price = token1 / token0). The pool PDA owns both vaults.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pool {
     /// Whether this account has been initialized.
     pub is_initialized: bool,
     /// Bump for the pool PDA `[b"pool", mint_0, mint_1, fee_pips_le]`.
     pub bump: u8,
-    /// Token-0 mint (base). Canonically `mint_0 < mint_1`.
+    /// Token-0 mint.
     pub mint_0: Pubkey,
-    /// Token-1 mint (quote).
+    /// Token-1 mint.
     pub mint_1: Pubkey,
-    /// Token-0 vault — the pool PDA's ATA for `mint_0`.
+    /// Token-0 vault: the pool PDA's ATA for `mint_0`.
     pub vault_0: Pubkey,
-    /// Token-1 vault — the pool PDA's ATA for `mint_1`.
+    /// Token-1 vault: the pool PDA's ATA for `mint_1`.
     pub vault_1: Pubkey,
-    /// Swap fee in pips (1e-6), Uniswap-V3 style.
+    /// Swap fee in pips (1e-6).
     pub fee_pips: u32,
-    /// Tick spacing — positions and initialized ticks align to it.
+    /// Tick spacing; positions and initialized ticks align to it.
     pub tick_spacing: u16,
-    /// Current tick (largest tick with `sqrt_price(tick) <= sqrt_price`).
+    /// Current tick: largest tick with `sqrt_price(tick) <= sqrt_price`, except `next_tick - 1` after a zero-for-one swap ends on a tick.
     pub current_tick: i32,
     /// Current sqrt-price, Q64.64.
     pub sqrt_price: u128,
     /// Liquidity in range at the current price.
     pub liquidity: u128,
-    /// All-time fee growth per unit liquidity, token 0 (Q64.64, wrapping).
+    /// Cumulative fee growth per unit of liquidity, token 0 (Q64.64, wrapping).
     pub fee_growth_global_0: u128,
-    /// All-time fee growth per unit liquidity, token 1 (Q64.64, wrapping).
+    /// Cumulative fee growth per unit of liquidity, token 1 (Q64.64, wrapping).
     pub fee_growth_global_1: u128,
+    /// Sum of every position's liquidity, in range or not; `SetPrice` needs it to be zero.
+    pub position_liquidity: u128,
+    /// Bit `i` is set iff the tick array starting at `first_start + i * span` holds an initialized tick (LSB first).
+    pub tick_array_bitmap: [u8; BITMAP_LEN],
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        Pool {
+            is_initialized: false,
+            bump: 0,
+            mint_0: Pubkey::default(),
+            mint_1: Pubkey::default(),
+            vault_0: Pubkey::default(),
+            vault_1: Pubkey::default(),
+            fee_pips: 0,
+            tick_spacing: 0,
+            current_tick: 0,
+            sqrt_price: 0,
+            liquidity: 0,
+            fee_growth_global_0: 0,
+            fee_growth_global_1: 0,
+            position_liquidity: 0,
+            tick_array_bitmap: [0; BITMAP_LEN],
+        }
+    }
 }
 
 impl Pool {
-    /// Unpack from a byte slice.
+    /// Unpack from a byte slice of exactly [`POOL_LEN`].
     pub fn unpack(input: &[u8]) -> Result<Pool, ProgramError> {
-        if input.len() < POOL_LEN {
+        if input.len() != POOL_LEN {
             return Err(ProgramError::InvalidAccountData);
         }
         let input = array_ref![input, 0, POOL_LEN];
@@ -96,7 +125,9 @@ impl Pool {
             liquidity,
             fee_growth_global_0,
             fee_growth_global_1,
-        ) = array_refs![input, 1, 1, 32, 32, 32, 32, 4, 2, 4, 16, 16, 16, 16];
+            position_liquidity,
+            tick_array_bitmap,
+        ) = array_refs![input, 1, 1, 32, 32, 32, 32, 4, 2, 4, 16, 16, 16, 16, 16, BITMAP_LEN];
         Ok(Pool {
             is_initialized: unpack_bool(is_initialized[0])?,
             bump: bump[0],
@@ -109,8 +140,10 @@ impl Pool {
             current_tick: i32::from_le_bytes(*current_tick),
             sqrt_price: u128::from_le_bytes(*sqrt_price),
             liquidity: u128::from_le_bytes(*liquidity),
+            position_liquidity: u128::from_le_bytes(*position_liquidity),
             fee_growth_global_0: u128::from_le_bytes(*fee_growth_global_0),
             fee_growth_global_1: u128::from_le_bytes(*fee_growth_global_1),
+            tick_array_bitmap: *tick_array_bitmap,
         })
     }
 
@@ -131,7 +164,9 @@ impl Pool {
             liquidity,
             fee_growth_global_0,
             fee_growth_global_1,
-        ) = mut_array_refs![output, 1, 1, 32, 32, 32, 32, 4, 2, 4, 16, 16, 16, 16];
+            position_liquidity,
+            tick_array_bitmap,
+        ) = mut_array_refs![output, 1, 1, 32, 32, 32, 32, 4, 2, 4, 16, 16, 16, 16, 16, BITMAP_LEN];
         is_initialized[0] = self.is_initialized as u8;
         bump[0] = self.bump;
         mint_0.copy_from_slice(self.mint_0.as_ref());
@@ -143,8 +178,106 @@ impl Pool {
         *current_tick = self.current_tick.to_le_bytes();
         *sqrt_price = self.sqrt_price.to_le_bytes();
         *liquidity = self.liquidity.to_le_bytes();
+        *position_liquidity = self.position_liquidity.to_le_bytes();
         *fee_growth_global_0 = self.fee_growth_global_0.to_le_bytes();
         *fee_growth_global_1 = self.fee_growth_global_1.to_le_bytes();
+        *tick_array_bitmap = self.tick_array_bitmap;
+    }
+
+    /// Start of the first tick array of the band at this pool's spacing.
+    fn first_array_start(&self) -> i64 {
+        let span = TICK_ARRAY_SIZE as i64 * self.tick_spacing as i64;
+        (MIN_TICK as i64).div_euclid(span) * span
+    }
+
+    /// Bits in use at this pool's spacing; none for a spacing the bitmap cannot cover.
+    fn bitmap_bits(&self) -> usize {
+        if self.tick_spacing < MIN_TIER_SPACING {
+            return 0;
+        }
+        tick_array_count(self.tick_spacing)
+    }
+
+    /// Bit of the array starting at `start`, or `None` if no array of the band starts there.
+    fn array_bit(&self, start: i32) -> Option<usize> {
+        if self.bitmap_bits() == 0 {
+            return None;
+        }
+        let span = TICK_ARRAY_SIZE as i64 * self.tick_spacing as i64;
+        let rel = start as i64 - self.first_array_start();
+        if rel < 0 || rel % span != 0 {
+            return None;
+        }
+        let bit = (rel / span) as usize;
+        (bit < self.bitmap_bits()).then_some(bit)
+    }
+
+    /// Whether the array starting at `start` holds an initialized tick.
+    pub fn array_initialized(&self, start: i32) -> bool {
+        self.array_bit(start)
+            .is_some_and(|bit| (self.tick_array_bitmap[bit / 8] >> (bit % 8)) & 1 == 1)
+    }
+
+    /// Record whether the array starting at `start` holds an initialized tick.
+    pub fn set_array_initialized(&mut self, start: i32, initialized: bool) -> Result<(), ClmmError> {
+        let bit = self.array_bit(start).ok_or(ClmmError::TickOutOfBounds)?;
+        let mask = 1u8 << (bit % 8);
+        if initialized {
+            self.tick_array_bitmap[bit / 8] |= mask;
+        } else {
+            self.tick_array_bitmap[bit / 8] &= !mask;
+        }
+        Ok(())
+    }
+
+    /// Start of the nearest array with its bit set, strictly below `start` going down or strictly above going up.
+    /// `start` need not be an array start.
+    pub fn next_initialized_array(&self, start: i32, zero_for_one: bool) -> Option<i32> {
+        let bits = self.bitmap_bits() as i64;
+        if bits == 0 {
+            return None;
+        }
+        let span = TICK_ARRAY_SIZE as i64 * self.tick_spacing as i64;
+        let at = (start as i64 - self.first_array_start()).div_euclid(span);
+        let bit = if zero_for_one {
+            let from = (at - 1).min(bits - 1);
+            if from < 0 {
+                return None;
+            }
+            self.set_bit_at_or_below(from as usize)?
+        } else {
+            let from = (at + 1).max(0);
+            if from >= bits {
+                return None;
+            }
+            self.set_bit_at_or_above(from as usize, bits as usize)?
+        };
+        Some((self.first_array_start() + bit as i64 * span) as i32)
+    }
+
+    fn set_bit_at_or_above(&self, from: usize, bits: usize) -> Option<usize> {
+        let mut i = from;
+        while i < bits {
+            let rest = self.tick_array_bitmap[i / 8] >> (i % 8);
+            if rest != 0 {
+                let bit = i + rest.trailing_zeros() as usize;
+                return (bit < bits).then_some(bit);
+            }
+            i = (i / 8 + 1) * 8;
+        }
+        None
+    }
+
+    fn set_bit_at_or_below(&self, from: usize) -> Option<usize> {
+        let mut i = from as i64;
+        while i >= 0 {
+            let head = self.tick_array_bitmap[i as usize / 8] << (7 - i % 8);
+            if head != 0 {
+                return Some((i - head.leading_zeros() as i64) as usize);
+            }
+            i = i / 8 * 8 - 1;
+        }
+        None
     }
 }
 
@@ -156,9 +289,7 @@ fn unpack_bool(b: u8) -> Result<bool, ProgramError> {
     }
 }
 
-/// One LP's liquidity over `[tick_lower, tick_upper]` — a PDA
-/// `[b"position", pool, owner, lower_le, upper_le]`, NOT an NFT (an NFT mint
-/// needs an ephemeral signer Rome's CPI precompile can't auto-sign).
+/// One owner's liquidity over `[tick_lower, tick_upper]`, a PDA `[b"position", pool, owner, lower_le, upper_le]`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Position {
     /// Whether this account has been initialized.
@@ -167,7 +298,7 @@ pub struct Position {
     pub bump: u8,
     /// The pool this position provides to.
     pub pool: Pubkey,
-    /// Owner: a Solana wallet pubkey OR an EVM user's `external_auth` PDA.
+    /// Owner: a Solana wallet or an EVM user's `external_auth` PDA.
     pub owner: Pubkey,
     /// Lower tick bound (spacing-aligned).
     pub tick_lower: i32,
@@ -179,16 +310,16 @@ pub struct Position {
     pub fee_growth_inside_0_last: u128,
     /// `fee_growth_inside` (token 1) at the last fee checkpoint (wrapping).
     pub fee_growth_inside_1_last: u128,
-    /// Collectable token-0 fees (and withdrawn principal is paid directly).
+    /// Collectable token-0 fees.
     pub tokens_owed_0: u64,
     /// Collectable token-1 fees.
     pub tokens_owed_1: u64,
 }
 
 impl Position {
-    /// Unpack from a byte slice.
+    /// Unpack from a byte slice of exactly [`POSITION_LEN`].
     pub fn unpack(input: &[u8]) -> Result<Position, ProgramError> {
-        if input.len() < POSITION_LEN {
+        if input.len() != POSITION_LEN {
             return Err(ProgramError::InvalidAccountData);
         }
         let input = array_ref![input, 0, POSITION_LEN];
@@ -249,9 +380,8 @@ impl Position {
         *tokens_owed_1 = self.tokens_owed_1.to_le_bytes();
     }
 
-    /// Accrue fees owed since the last checkpoint from the CURRENT
-    /// `fee_growth_inside` values, then re-checkpoint. Errors (rather than
-    /// silently capping) if owed overflows u64 — collect first.
+    /// Accrue fees since the last checkpoint at the current inside growth, then re-checkpoint.
+    /// Errors if owed fees overflow `u64`.
     pub fn update_fees(&mut self, inside_0: u128, inside_1: u128) -> Result<(), ClmmError> {
         let owed_0 = fees_owed(self.liquidity, inside_0, self.fee_growth_inside_0_last)?;
         let owed_1 = fees_owed(self.liquidity, inside_1, self.fee_growth_inside_1_last)?;
@@ -290,11 +420,9 @@ impl Tick {
         self.liquidity_gross != 0
     }
 
-    /// Apply a position's `liquidity_delta` to this tick (`is_upper` selects
-    /// the net sign). Returns whether the tick flipped initialized ⇄ empty.
-    /// On first initialization, `fee_growth_outside` is seeded with the global
-    /// values iff `tick_index <= current_tick` (UV3 convention: all past
-    /// growth is assumed below the tick).
+    /// Apply a position's `liquidity_delta` (`is_upper` selects the net sign). Returns whether the
+    /// tick flipped between initialized and empty. On first initialization at or below the current
+    /// tick, `fee_growth_outside` is seeded with the globals.
     pub fn update(
         &mut self,
         liquidity_delta: i128,
@@ -307,8 +435,6 @@ impl Tick {
         let gross_before = self.liquidity_gross;
         let gross_after = add_liquidity_delta(gross_before, liquidity_delta)?;
         if gross_before == 0 && tick_index <= current_tick {
-            // UV3 convention: all past growth is assumed to have happened
-            // below (at-or-left-of) the tick being initialized.
             self.fee_growth_outside_0 = fee_growth_global_0;
             self.fee_growth_outside_1 = fee_growth_global_1;
         }
@@ -319,34 +445,26 @@ impl Tick {
             self.liquidity_net.checked_add(liquidity_delta)
         }
         .ok_or(ClmmError::MathOverflow)?;
-        // NOTE: a tick that flips empty is NOT cleared here. `fee_growth_outside`
-        // must survive until the CALLER has snapshotted the position's fees from
-        // it — clearing a dead tick's outside before the snapshot over-credits
-        // the removing position (audit CRITICAL). The caller clears a flipped-
-        // empty tick AFTER `update_fees` (see [`crate::engine::modify_position`],
-        // UV3 clear-after ordering). `clear` does the zeroing.
+        // A flipped-empty tick keeps `fee_growth_outside` until the caller has checkpointed fees;
+        // see `Tick::clear`.
         Ok((gross_after == 0) != (gross_before == 0))
     }
 
-    /// Zero a dead tick's `fee_growth_outside` so a later re-initialization
-    /// starts clean. MUST be called only AFTER any position that references
-    /// this tick has snapshotted its fees (UV3 clear-after ordering) — clearing
-    /// earlier over-credits the removing position (audit CRITICAL).
+    /// Zero a dead tick's `fee_growth_outside`. Call only after the removing position has
+    /// checkpointed its fees; clearing earlier over-credits it.
     pub fn clear(&mut self) {
         self.fee_growth_outside_0 = 0;
         self.fee_growth_outside_1 = 0;
     }
 
-    /// Cross this tick during a swap: flip `fee_growth_outside` to the other
-    /// side and return `liquidity_net` (caller applies it sign-adjusted for
-    /// the crossing direction).
+    /// Flip `fee_growth_outside`; return `liquidity_net` not sign-adjusted (caller negates it for zero-for-one).
     pub fn cross(&mut self, fee_growth_global_0: u128, fee_growth_global_1: u128) -> i128 {
         self.fee_growth_outside_0 = fee_growth_global_0.wrapping_sub(self.fee_growth_outside_0);
         self.fee_growth_outside_1 = fee_growth_global_1.wrapping_sub(self.fee_growth_outside_1);
         self.liquidity_net
     }
 
-    /// Unpack one tick from a TICK_LEN slice.
+    /// Unpack one tick from a `TICK_LEN` slice.
     pub fn unpack(input: &[u8]) -> Tick {
         let input = array_ref![input, 0, TICK_LEN];
         let (liquidity_gross, liquidity_net, fee_growth_outside_0, fee_growth_outside_1) =
@@ -359,7 +477,7 @@ impl Tick {
         }
     }
 
-    /// Pack into a TICK_LEN slice.
+    /// Pack into a `TICK_LEN` slice.
     pub fn pack(&self, output: &mut [u8]) {
         let output = array_mut_ref![output, 0, TICK_LEN];
         let (liquidity_gross, liquidity_net, fee_growth_outside_0, fee_growth_outside_1) =
@@ -371,7 +489,7 @@ impl Tick {
     }
 }
 
-/// `fee_growth_inside` for a position's range given its two boundary ticks.
+/// Fee growth inside a position's range, from its two boundary ticks.
 pub fn fee_growth_inside_from_ticks(
     lower: &Tick,
     upper: &Tick,
@@ -401,7 +519,7 @@ pub fn fee_growth_inside_from_ticks(
     )
 }
 
-/// Is `tick` a valid, spacing-aligned tick bound?
+/// Errors unless `tick` is within the band and a multiple of `tick_spacing`.
 pub fn check_tick(tick: i32, tick_spacing: u16) -> Result<(), ClmmError> {
     if !(MIN_TICK..=MAX_TICK).contains(&tick) {
         return Err(ClmmError::TickOutOfBounds);
@@ -412,19 +530,15 @@ pub fn check_tick(tick: i32, tick_spacing: u16) -> Result<(), ClmmError> {
     Ok(())
 }
 
-/// Start index of the tick array containing `tick` (floor-aligned to
-/// `TICK_ARRAY_SIZE · tick_spacing`). Computed in i64 so an adversarial
-/// out-of-band `tick` (e.g. near `i32::MIN`, possible via unvalidated
-/// instruction data) can't overflow the multiply; the result is only ever
-/// used where an out-of-band start subsequently fails validation.
+/// Start index of the tick array holding `tick`, floor-aligned to `TICK_ARRAY_SIZE * tick_spacing`.
+/// Computed in `i64` so an out-of-band `tick` cannot overflow.
 pub fn tick_array_start_index(tick: i32, tick_spacing: u16) -> i32 {
     let span = TICK_ARRAY_SIZE as i64 * tick_spacing as i64;
     let start = (tick as i64).div_euclid(span) * span;
     start.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
-/// Byte offset of `tick`'s slot inside a tick-array account's data. Errors if
-/// `tick` is misaligned or outside the array's window.
+/// Byte offset of `tick`'s slot in a tick-array account; errors if misaligned or outside the array.
 pub fn tick_offset(start_tick_index: i32, tick_spacing: u16, tick: i32) -> Result<usize, ClmmError> {
     let spacing = tick_spacing as i32;
     let rel = tick - start_tick_index;
@@ -438,13 +552,24 @@ pub fn tick_offset(start_tick_index: i32, tick_spacing: u16, tick: i32) -> Resul
     Ok(TICK_ARRAY_HEADER_LEN + slot as usize * TICK_LEN)
 }
 
-/// Read `tick` from a tick-array account's full data.
+/// Whether slot `slot` of tick-array account data holds an initialized tick.
+pub fn slot_initialized(data: &[u8], slot: usize) -> bool {
+    let off = TICK_ARRAY_HEADER_LEN + slot * TICK_LEN;
+    data[off..off + 16].iter().any(|b| *b != 0)
+}
+
+/// Whether any slot of tick-array account data holds an initialized tick.
+pub fn array_has_initialized_tick(data: &[u8]) -> bool {
+    (0..TICK_ARRAY_SIZE).any(|slot| slot_initialized(data, slot))
+}
+
+/// Read `tick` from tick-array account data.
 pub fn get_tick(data: &[u8], start_tick_index: i32, tick_spacing: u16, tick: i32) -> Result<Tick, ClmmError> {
     let off = tick_offset(start_tick_index, tick_spacing, tick)?;
     Ok(Tick::unpack(&data[off..off + TICK_LEN]))
 }
 
-/// Write `tick` into a tick-array account's full data.
+/// Write `tick` into tick-array account data.
 pub fn set_tick(
     data: &mut [u8],
     start_tick_index: i32,
@@ -457,7 +582,7 @@ pub fn set_tick(
     Ok(())
 }
 
-/// Pack a tick-array header (`is_initialized=1`, bump, pool, start index).
+/// Write a tick-array header: initialized flag, bump, pool, start index.
 pub fn pack_tick_array_header(data: &mut [u8], bump: u8, pool: &Pubkey, start_tick_index: i32) {
     let header = array_mut_ref![data, 0, TICK_ARRAY_HEADER_LEN];
     let (is_initialized, bump_out, pool_out, start) = mut_array_refs![header, 1, 1, 32, 4];
@@ -467,9 +592,9 @@ pub fn pack_tick_array_header(data: &mut [u8], bump: u8, pool: &Pubkey, start_ti
     *start = start_tick_index.to_le_bytes();
 }
 
-/// Unpack + validate a tick-array header; returns `(bump, pool, start_tick_index)`.
+/// Read a tick-array header as `(bump, pool, start_tick_index)`; errors if uninitialized or not exactly [`TICK_ARRAY_LEN`].
 pub fn unpack_tick_array_header(data: &[u8]) -> Result<(u8, Pubkey, i32), ProgramError> {
-    if data.len() < TICK_ARRAY_LEN {
+    if data.len() != TICK_ARRAY_LEN {
         return Err(ProgramError::InvalidAccountData);
     }
     let header = array_ref![data, 0, TICK_ARRAY_HEADER_LEN];
@@ -484,286 +609,4 @@ pub fn unpack_tick_array_header(data: &[u8]) -> Result<(u8, Pubkey, i32), Progra
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_pool() -> Pool {
-        Pool {
-            is_initialized: true,
-            bump: 252,
-            mint_0: Pubkey::new_unique(),
-            mint_1: Pubkey::new_unique(),
-            vault_0: Pubkey::new_unique(),
-            vault_1: Pubkey::new_unique(),
-            fee_pips: 3000,
-            tick_spacing: 64,
-            current_tick: -7,
-            sqrt_price: 18446744073709551616,
-            liquidity: 123456789012345678901234567890,
-            fee_growth_global_0: u128::MAX - 5,
-            fee_growth_global_1: 42,
-        }
-    }
-
-    fn sample_position() -> Position {
-        Position {
-            is_initialized: true,
-            bump: 254,
-            pool: Pubkey::new_unique(),
-            owner: Pubkey::new_unique(),
-            tick_lower: -1280,
-            tick_upper: 1280,
-            liquidity: 5_000_000_000,
-            fee_growth_inside_0_last: 1 << 70,
-            fee_growth_inside_1_last: u128::MAX - 1,
-            tokens_owed_0: 17,
-            tokens_owed_1: 0,
-        }
-    }
-
-    #[test]
-    fn pool_pack_roundtrip() {
-        let p = sample_pool();
-        let mut buf = [0u8; POOL_LEN];
-        p.pack(&mut buf);
-        assert_eq!(Pool::unpack(&buf).unwrap(), p);
-    }
-
-    #[test]
-    fn pool_rejects_bad_init_flag() {
-        let p = sample_pool();
-        let mut buf = [0u8; POOL_LEN];
-        p.pack(&mut buf);
-        buf[0] = 2;
-        assert!(Pool::unpack(&buf).is_err());
-    }
-
-    #[test]
-    fn position_pack_roundtrip() {
-        let p = sample_position();
-        let mut buf = [0u8; POSITION_LEN];
-        p.pack(&mut buf);
-        assert_eq!(Position::unpack(&buf).unwrap(), p);
-    }
-
-    #[test]
-    fn tick_pack_roundtrip_negative_net() {
-        let t = Tick {
-            liquidity_gross: 999,
-            liquidity_net: -12345678901234567890i128,
-            fee_growth_outside_0: u128::MAX,
-            fee_growth_outside_1: 1,
-        };
-        let mut buf = [0u8; TICK_LEN];
-        t.pack(&mut buf);
-        assert_eq!(Tick::unpack(&buf), t);
-    }
-
-    // ── tick array geometry ─────────────────────────────────────────────────
-
-    #[test]
-    fn start_index_floor_aligns_negatives() {
-        // span = 88 * 64 = 5632
-        assert_eq!(tick_array_start_index(0, 64), 0);
-        assert_eq!(tick_array_start_index(5631, 64), 0);
-        assert_eq!(tick_array_start_index(5632, 64), 5632);
-        assert_eq!(tick_array_start_index(-1, 64), -5632);
-        assert_eq!(tick_array_start_index(-5632, 64), -5632);
-        assert_eq!(tick_array_start_index(-5633, 64), -11264);
-    }
-
-    #[test]
-    fn check_tick_alignment_and_bounds() {
-        assert!(check_tick(128, 64).is_ok());
-        assert!(check_tick(-128, 64).is_ok());
-        assert_eq!(check_tick(65, 64), Err(ClmmError::InvalidTickRange));
-        assert_eq!(check_tick(-65, 64), Err(ClmmError::InvalidTickRange));
-        assert_eq!(check_tick(MAX_TICK + 1, 1), Err(ClmmError::TickOutOfBounds));
-        assert_eq!(check_tick(MIN_TICK - 1, 1), Err(ClmmError::TickOutOfBounds));
-    }
-
-    #[test]
-    fn tick_offset_within_window() {
-        // window [5632, 5632 + 88*64)
-        assert_eq!(tick_offset(5632, 64, 5632).unwrap(), TICK_ARRAY_HEADER_LEN);
-        assert_eq!(
-            tick_offset(5632, 64, 5632 + 64).unwrap(),
-            TICK_ARRAY_HEADER_LEN + TICK_LEN
-        );
-        assert_eq!(
-            tick_offset(5632, 64, 5632 + 87 * 64).unwrap(),
-            TICK_ARRAY_HEADER_LEN + 87 * TICK_LEN
-        );
-        // misaligned
-        assert!(tick_offset(5632, 64, 5633).is_err());
-        // outside window (one past the last slot)
-        assert!(tick_offset(5632, 64, 5632 + 88 * 64).is_err());
-        // below window
-        assert!(tick_offset(5632, 64, 5632 - 64).is_err());
-    }
-
-    #[test]
-    fn get_set_tick_in_account_data() {
-        let mut data = vec![0u8; TICK_ARRAY_LEN];
-        let start = -5632;
-        let t = Tick {
-            liquidity_gross: 7,
-            liquidity_net: -7,
-            fee_growth_outside_0: 3,
-            fee_growth_outside_1: 4,
-        };
-        set_tick(&mut data, start, 64, -64, &t).unwrap();
-        assert_eq!(get_tick(&data, start, 64, -64).unwrap(), t);
-        // untouched slots stay default
-        assert_eq!(get_tick(&data, start, 64, -128).unwrap(), Tick::default());
-    }
-
-    #[test]
-    fn tick_array_header_roundtrip() {
-        let mut data = vec![0u8; TICK_ARRAY_LEN];
-        let pool = Pubkey::new_unique();
-        pack_tick_array_header(&mut data, 251, &pool, -11264);
-        let (bump, got_pool, start) = unpack_tick_array_header(&data).unwrap();
-        assert_eq!((bump, got_pool, start), (251, pool, -11264));
-    }
-
-    #[test]
-    fn tick_array_header_uninitialized_rejected() {
-        let data = vec![0u8; TICK_ARRAY_LEN];
-        assert!(unpack_tick_array_header(&data).is_err());
-    }
-
-    // ── tick update / cross semantics (UV3) ────────────────────────────────
-
-    #[test]
-    fn update_seeds_outside_growth_iff_at_or_below_current() {
-        // tick <= current_tick → outside seeded with global on first init.
-        let mut t = Tick::default();
-        let flipped = t.update(100, false, -64, 0, 111, 222).unwrap();
-        assert!(flipped, "0 → nonzero flips");
-        assert_eq!(t.fee_growth_outside_0, 111);
-        assert_eq!(t.fee_growth_outside_1, 222);
-
-        // tick > current_tick → outside stays 0.
-        let mut t = Tick::default();
-        t.update(100, true, 64, 0, 111, 222).unwrap();
-        assert_eq!(t.fee_growth_outside_0, 0);
-        assert_eq!(t.fee_growth_outside_1, 0);
-    }
-
-    #[test]
-    fn update_does_not_reseed_when_already_initialized() {
-        let mut t = Tick::default();
-        t.update(100, false, -64, 0, 111, 222).unwrap();
-        // second position on the same tick: outside must NOT re-seed.
-        let flipped = t.update(50, false, -64, 0, 999, 999).unwrap();
-        assert!(!flipped, "nonzero → nonzero does not flip");
-        assert_eq!(t.fee_growth_outside_0, 111);
-        assert_eq!(t.liquidity_gross, 150);
-    }
-
-    #[test]
-    fn update_net_sign_lower_adds_upper_subtracts() {
-        let mut t = Tick::default();
-        t.update(100, false, 0, 0, 0, 0).unwrap(); // lower bound
-        assert_eq!(t.liquidity_net, 100);
-        let mut t = Tick::default();
-        t.update(100, true, 0, 0, 0, 0).unwrap(); // upper bound
-        assert_eq!(t.liquidity_net, -100);
-    }
-
-    #[test]
-    fn update_flip_to_empty_on_full_removal() {
-        let mut t = Tick::default();
-        t.update(100, false, 0, 0, 0, 0).unwrap();
-        let flipped = t.update(-100, false, 0, 0, 0, 0).unwrap();
-        assert!(flipped, "nonzero → 0 flips");
-        assert!(!t.is_initialized());
-        assert_eq!(t.liquidity_net, 0);
-    }
-
-    #[test]
-    fn flip_to_empty_does_not_clear_outside_growth_in_update() {
-        // Tick::update must NOT clear a flipped-empty tick's outside growth —
-        // the removing position still needs to snapshot its fees from these
-        // values. Clearing is done by the caller AFTER the snapshot (see
-        // engine::modify_position, UV3 clear-after). Clearing here would
-        // over-credit the removal (audit CRITICAL).
-        let mut t = Tick::default();
-        t.update(100, false, -64, 0, 111, 222).unwrap(); // seeded (111, 222)
-        let flipped = t.update(-100, false, -64, 0, 500, 600).unwrap(); // flips to empty
-        assert!(flipped, "nonzero → 0 flips");
-        assert!(!t.is_initialized());
-        assert_eq!(t.fee_growth_outside_0, 111, "outside RETAINED until caller clears");
-        assert_eq!(t.fee_growth_outside_1, 222);
-        // The explicit clear zeroes it (what modify_position calls post-snapshot).
-        t.clear();
-        assert_eq!(t.fee_growth_outside_0, 0);
-        assert_eq!(t.fee_growth_outside_1, 0);
-    }
-
-    #[test]
-    fn update_rejects_removing_more_than_gross() {
-        let mut t = Tick::default();
-        t.update(100, false, 0, 0, 0, 0).unwrap();
-        assert!(t.update(-101, false, 0, 0, 0, 0).is_err());
-    }
-
-    #[test]
-    fn cross_flips_outside_and_returns_net() {
-        let mut t = Tick::default();
-        t.update(100, false, -64, 0, 40, 60).unwrap(); // seeded outside = (40, 60)
-        let net = t.cross(100, 200);
-        assert_eq!(net, 100);
-        assert_eq!(t.fee_growth_outside_0, 60, "global - outside");
-        assert_eq!(t.fee_growth_outside_1, 140);
-        // crossing back restores the original values.
-        t.cross(100, 200);
-        assert_eq!(t.fee_growth_outside_0, 40);
-        assert_eq!(t.fee_growth_outside_1, 60);
-    }
-
-    // ── position fee accrual ────────────────────────────────────────────────
-
-    #[test]
-    fn position_update_fees_accrues_and_checkpoints() {
-        let mut p = sample_position();
-        p.liquidity = 50;
-        p.fee_growth_inside_0_last = 0;
-        p.fee_growth_inside_1_last = 0;
-        p.tokens_owed_0 = 0;
-        p.tokens_owed_1 = 0;
-        // Δinside_0 = 2.0/liq → owed_0 = 100; Δinside_1 = 0.5/liq → owed_1 = 25.
-        p.update_fees(2 << 64, 1 << 63).unwrap();
-        assert_eq!(p.tokens_owed_0, 100);
-        assert_eq!(p.tokens_owed_1, 25);
-        assert_eq!(p.fee_growth_inside_0_last, 2 << 64);
-        assert_eq!(p.fee_growth_inside_1_last, 1 << 63);
-        // idempotent at the same growth: no double-accrual.
-        p.update_fees(2 << 64, 1 << 63).unwrap();
-        assert_eq!(p.tokens_owed_0, 100);
-        assert_eq!(p.tokens_owed_1, 25);
-    }
-
-    #[test]
-    fn position_update_fees_errors_on_owed_overflow() {
-        let mut p = sample_position();
-        p.liquidity = u64::MAX as u128;
-        p.tokens_owed_0 = u64::MAX;
-        p.fee_growth_inside_0_last = 0;
-        p.fee_growth_inside_1_last = 0;
-        assert!(p.update_fees(1 << 64, 0).is_err());
-    }
-
-    #[test]
-    fn fee_growth_inside_from_ticks_matches_fee_math() {
-        // In-range, growth accrued outside both bounds is excluded.
-        let lower = Tick { fee_growth_outside_0: 300, ..Tick::default() };
-        let upper = Tick { fee_growth_outside_0: 200, ..Tick::default() };
-        let (in0, in1) =
-            fee_growth_inside_from_ticks(&lower, &upper, -100, 100, 0, 1000, 0);
-        assert_eq!(in0, 500);
-        assert_eq!(in1, 0);
-    }
-}
+#[cfg(test)] mod tests;

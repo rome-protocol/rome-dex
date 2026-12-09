@@ -17,6 +17,7 @@ import {
   startFlow,
   stepFlow,
   succeedFlow,
+  confirmingFlow,
   failFlow,
   type FlowState,
   type FlowStep,
@@ -28,7 +29,7 @@ import {
 export type { FlowState, FlowStep, FlowStepState } from "@/lib/flowState";
 
 /** Swap journey step ids, in order. `approve` is present only when truly needed. */
-export type FlowStepId = "approve" | "confirm" | "swap" | "receive";
+export type FlowStepId = "approve" | "prepare" | "confirm" | "swap" | "receive";
 
 interface FlowApi {
   flow: FlowState;
@@ -40,6 +41,8 @@ interface FlowApi {
   step(id: FlowStepId, state: FlowStepState): void;
   /** Terminal success: every step done, hash + explorer link land in the strip. */
   succeed(txHash: string, explorer?: string): void;
+  /** Sent but not confirmed in time: still confirming, may yet land. */
+  confirming(txHash: string, explorer?: string, note?: string): void;
   /** Terminal failure: the active step fails, the rest stay put. */
   fail(note: string): void;
   /** Back to the generic journey. */
@@ -59,12 +62,13 @@ export function SwapFlowProvider({ children }: { children: React.ReactNode }) {
   const start = useCallback(() => setFlow((f) => startFlow(f)), []);
   const step = useCallback((id: FlowStepId, state: FlowStepState) => setFlow((f) => stepFlow(f, id, state)), []);
   const succeed = useCallback((txHash: string, explorer?: string) => setFlow((f) => succeedFlow(f, txHash, explorer)), []);
+  const confirming = useCallback((txHash: string, explorer?: string, note?: string) => setFlow((f) => confirmingFlow(f, txHash, explorer, note)), []);
   const fail = useCallback((note: string) => setFlow((f) => failFlow(f, note)), []);
   const reset = useCallback(() => setFlow(IDLE_FLOW), []);
 
   const api = useMemo(
-    () => ({ flow, plan, start, step, succeed, fail, reset }),
-    [flow, plan, start, step, succeed, fail, reset],
+    () => ({ flow, plan, start, step, succeed, confirming, fail, reset }),
+    [flow, plan, start, step, succeed, confirming, fail, reset],
   );
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>;
 }

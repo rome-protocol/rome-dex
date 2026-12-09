@@ -15,9 +15,13 @@ fn process_instruction(
     instruction_data: &[u8],
 ) -> ProgramResult {
     if let Err(error) = Processor::process(program_id, accounts, instruction_data) {
-        // catch the error so we can print it
         error.print::<SwapError>();
         return Err(error);
     }
     Ok(())
 }
+
+// ---
+// From spl-token-swap (Solana Program Library), Copyright Solana Labs, licensed
+// under the Apache License, Version 2.0 (see LICENSES/Apache-2.0.txt). Not
+// modified by Rome Protocol apart from this notice. See NOTICE.

@@ -2,9 +2,10 @@
  * pool.spec.ts — Pool detail (/pools/[id]).
  *
  * Price chart canvas renders, the kv stat grid is present, and the LiquidityPanel
- * exposes the Add / Remove / Zap segmented control (no wallet needed).
+ * exposes the Add / Remove segmented control (no wallet needed); Zap-in was removed.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
+import { CHAIN_STORAGE_KEY } from "../lib/chains/store-constants.mjs";
 
 test.describe("Pool detail screen", () => {
   test.beforeEach(async ({ page }) => {
@@ -32,12 +33,12 @@ test.describe("Pool detail screen", () => {
     await expect(kv).toContainText("Reserve USDC");
   });
 
-  test("LiquidityPanel has Add / Remove / Zap controls", async ({ page }) => {
+  test("LiquidityPanel has Add / Remove controls and no Zap-in", async ({ page }) => {
     const panel = page.getByTestId("liquidity-panel");
     await expect(panel).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("liq-tab-add")).toBeVisible();
     await expect(page.getByTestId("liq-tab-remove")).toBeVisible();
-    await expect(page.getByTestId("liq-tab-zap")).toBeVisible();
+    await expect(page.getByTestId("liq-tab-zap")).toHaveCount(0);
 
     // Add is the default active segment (aria-selected — stable hook).
     await expect(page.getByTestId("liq-tab-add")).toHaveAttribute("aria-selected", "true");
@@ -48,7 +49,9 @@ test.describe("Pool detail screen", () => {
     await expect(page.getByTestId("liq-tab-add")).toHaveAttribute("aria-selected", "false");
   });
 
+  // Pool 1030 is on Esquiline; Hadrian (the default chain) has no USDC/ETH pool since the canonical fresh stack.
   test("2nd-pair pool detail (/pools/1030) renders USDC/ETH", async ({ page }) => {
+    await page.addInitScript(([k, v]) => localStorage.setItem(k, v), [CHAIN_STORAGE_KEY, "121212"]);
     await page.goto("/pools/1030");
     const head = page.locator(".sc-head");
     await expect(head).toContainText("USDC");
@@ -59,7 +62,7 @@ test.describe("Pool detail screen", () => {
 
   test("unknown tier id shows a graceful not-found message", async ({ page }) => {
     await page.goto("/pools/9999");
-    await expect(page.locator(".wrap.page")).toContainText("No pool for tier id", {
+    await expect(page.locator(".wrap.page")).toContainText("This pool does not exist.", {
       timeout: 15_000,
     });
   });

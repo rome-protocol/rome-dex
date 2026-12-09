@@ -3,7 +3,7 @@ name = "rome-dex-farm"
 version = "0.1.0"
 description = "Rome DEX liquidity-mining farm — MasterChef-style, dual-lane (Solana + EVM-via-CPI), authority-agnostic"
 authors = ["Rome Protocol"]
-license = "Apache-2.0"
+license-file = "../LICENSE"
 edition = "2021"
 
 [features]

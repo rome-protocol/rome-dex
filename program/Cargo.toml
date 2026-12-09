@@ -4,17 +4,18 @@ version = "3.0.0"
 description = "Rome DEX — dual-lane constant-product AMM (fork of Solana Program Library Token Swap)"
 authors = ["Solana Labs Maintainers <maintainers@solanalabs.com>"]
 repository = "https://github.com/solana-labs/solana-program-library"
-license = "Apache-2.0"
+# Upstream-derived (Apache-2.0, Solana Labs); Rome's modifications are under the
+# Rome Protocol licence. See ../NOTICE and ../LICENSES/Apache-2.0.txt.
+license = "Apache-2.0 AND LicenseRef-Rome-Protocol"
 edition = "2021"
 
 [features]
 no-entrypoint = []
 production = []
-fuzz = ["arbitrary", "roots"]
+mainnet = []
 
 [dependencies]
 arrayref = "0.3.9"
-enum_dispatch = "0.3.13"
 num-derive = "0.4"
 num-traits = "0.2"
 solana-program = "2.1.0"
@@ -22,8 +23,6 @@ spl-math = { version = "0.3", features = ["no-entrypoint"] }
 spl-token = { version = "7.0", features = [ "no-entrypoint" ] }
 spl-token-2022 = { version = "6.0.0", features = [ "no-entrypoint" ] }
 thiserror = "2.0"
-arbitrary = { version = "1.4", features = ["derive"], optional = true }
-roots = { version = "0.0.8", optional = true }
 
 [dev-dependencies]
 proptest = "1.6"

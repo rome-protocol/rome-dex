@@ -1,0 +1,251 @@
+/* Icons, dialogs, pickers, menus and tooltips: the shared controls of the app (components/Icons, Dialog, TokenPicker, MenuSelect, Tooltip,
+   AccountMenu). Loaded after globals.css; uses the same tokens. */
+.ico { flex:0 0 auto; display:inline-block; vertical-align:middle; }
+.ok-mark { color:var(--up); display:inline-flex; align-items:center; gap:4px; }
+
+/* One dialog frame: serif title, square close button top right (the Rome app's token window). */
+.dlg { outline:none; }
+.dlg-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:18px; }
+.confirm-modal.dlg h3 { font-family:var(--serif); font-weight:400; font-size:24px; letter-spacing:-.01em; margin:0; line-height:1.2; }
+.dlg-close { width:34px; height:34px; flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center; padding:0; border-radius:9px; border:1px solid var(--line); background:var(--panel-2); color:var(--muted); }
+.dlg-close:hover, .dlg-close:focus-visible { border-color:var(--bridge); color:var(--ink); outline:none; }
+.confirm-modal.dlg { max-height:calc(100dvh - 48px); overflow-y:auto; }
+
+/* Token picker window: search, then hairline rows with logo, symbol, name and short address. */
+.tsearch { display:flex; align-items:center; gap:10px; padding:11px 14px; border-radius:12px; border:1px solid var(--line); background:var(--panel-2); color:var(--faint); transition:border-color .16s var(--ease); }
+.tsearch:focus-within { border-color:var(--bridge); color:var(--muted); }
+.tsearch input { flex:1; min-width:0; border:0; outline:0; background:transparent; color:var(--ink); font:inherit; font-size:15.5px; }
+.tsearch input::placeholder { color:var(--faint); }
+.tlist { margin-top:10px; max-height:min(56dvh,420px); overflow-y:auto; display:flex; flex-direction:column; }
+.trow { display:flex; align-items:center; gap:12px; width:100%; padding:11px 8px; border:0; border-top:1px solid var(--line-2); background:transparent; color:var(--ink); text-align:left; font:inherit; border-radius:0; }
+.trow:first-child { border-top:0; }
+.trow:hover, .trow:focus-visible { background:var(--line-2); outline:none; }
+.trow[aria-pressed="true"] { background:rgba(180,92,230,.10); }
+.trow-id { display:flex; flex-direction:column; min-width:0; flex:1; line-height:1.3; }
+.trow-sym { font-weight:600; font-size:15.5px; }
+.trow-name { color:var(--muted); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.trow-end { display:flex; flex-direction:column; align-items:flex-end; gap:2px; flex:0 0 auto; }
+.trow-addr { color:var(--faint); font-size:12px; }
+.trow-bal { font-size:13.5px; color:var(--ink); }
+.trow-tick { color:var(--bridge); }
+.tnote { padding:14px 8px; color:var(--muted); font-size:14.5px; }
+.tnote-bad { display:flex; gap:10px; align-items:flex-start; margin-top:6px; padding:12px 14px; border-radius:12px; background:var(--down-dim); border:1px solid rgba(240,97,106,.35); color:var(--down); }
+.tnote-bad svg { margin-top:2px; }
+
+/* The token chip: mark, symbol, chevron; opens the picker. */
+.tbtn { display:inline-flex; align-items:center; gap:9px; padding:6px 12px 6px 6px; border-radius:999px; border:1px solid var(--line); background:var(--panel-3); color:var(--ink); font:inherit; font-weight:600; font-size:15.5px; white-space:nowrap; flex-shrink:0; transition:border-color .16s var(--ease); }
+.tbtn:hover, .tbtn:focus-visible { border-color:var(--bridge); outline:none; }
+.tbtn:disabled { opacity:.6; cursor:default; }
+.tbtn-empty { padding:9px 12px 9px 16px; color:var(--muted); font-weight:500; }
+.tbtn-chev { color:var(--muted); }
+.tbtn-block { display:flex; width:100%; border-radius:14px; padding:10px 14px 10px 10px; background:var(--panel-2); }
+.tbtn-block .tbtn-sym { flex:1; text-align:left; }
+.tbtn-block.tbtn-empty { padding:14px 16px; }
+
+/* A short menu (chain, pool): a button and a styled list under it. */
+.msel { position:relative; }
+.msel-btn { display:flex; align-items:center; gap:9px; width:100%; padding:9px 12px 9px 13px; border-radius:11px; border:1px solid var(--line); background:var(--panel-2); color:var(--ink); font:inherit; font-size:14px; font-weight:600; transition:border-color .16s var(--ease); }
+.msel-btn:hover, .msel-btn:focus-visible, .msel-btn[aria-expanded="true"] { border-color:var(--bridge); outline:none; }
+.msel-val { flex:1; min-width:0; display:flex; align-items:center; gap:9px; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.msel-chev { color:var(--muted); transition:transform .16s var(--ease); }
+.msel-btn[aria-expanded="true"] .msel-chev { transform:rotate(180deg); }
+.msel-list { position:absolute; z-index:50; top:calc(100% + 6px); min-width:100%; max-width:min(92vw,360px); padding:6px; border-radius:12px; border:1px solid var(--line); background:var(--panel); box-shadow:0 18px 48px rgba(0,0,0,.45); display:flex; flex-direction:column; gap:2px; }
+.msel-left { left:0; } .msel-right { right:0; }
+.msel-item { display:flex; align-items:center; gap:10px; width:100%; padding:10px 12px; border:0; border-radius:8px; background:transparent; color:var(--ink); font:inherit; font-size:14px; text-align:left; white-space:nowrap; }
+.msel-item:hover, .msel-item:focus-visible { background:var(--line-2); outline:none; }
+.msel-item[aria-checked="true"] { background:rgba(180,92,230,.10); }
+.msel-item-label { flex:1; min-width:0; display:flex; align-items:center; gap:9px; }
+.msel-tick { color:var(--bridge); }
+.msel-chain { width:auto; }
+.msel-chain .msel-btn { padding:9px 10px 9px 13px; gap:8px; }
+
+/* One tooltip, in place of the browser's own balloon. */
+.tip { position:relative; display:inline-flex; }
+.tip-block { display:block; }
+.tip-bubble { position:absolute; z-index:60; bottom:calc(100% + 8px); width:max-content; max-width:min(260px,80vw); padding:8px 11px; border-radius:9px; background:var(--panel-3); border:1px solid var(--line); color:var(--ink); font-family:var(--sans); font-size:13px; font-weight:400; line-height:1.45; letter-spacing:0; text-transform:none; white-space:normal; text-align:left; box-shadow:0 10px 28px rgba(0,0,0,.45); pointer-events:none; overflow-wrap:anywhere; }
+.tip-center { left:50%; transform:translateX(-50%); } .tip-start { left:0; } .tip-end { right:0; }
+/* A figure that carries a note: a faint dotted underline, in the figure's own colour so it follows every look and theme. */
+.tip-cue > :first-child { text-decoration:underline dotted; text-decoration-thickness:1px; text-underline-offset:4px; text-decoration-color:color-mix(in srgb, currentColor 38%, transparent); }
+.clmm-picker { width:340px; max-width:100%; }
+@media (max-width:720px) { .clmm-picker { width:100%; } }
+.clmm-picker .msel-list { width:100%; }
+
+/* Account pill and menu (the Rome app's AccountMenu shape). */
+.wpill .caret { color:var(--muted); font-size:inherit; }
+.wmark { border-radius:8px; object-fit:cover; flex:0 0 auto; }
+.wmark-fallback { display:inline-flex; align-items:center; justify-content:center; }
+.wmark-fallback.evm { color:var(--evm); background:var(--evm-dim); }
+.wmark-fallback.sol { color:var(--sol); background:var(--sol-dim); }
+.wpill .wmark { border-radius:50%; }
+.account-menu { min-width:280px; padding:8px; gap:2px; }
+.am-head { display:flex; align-items:center; gap:12px; padding:10px 10px 8px; }
+.am-who { display:flex; flex-direction:column; min-width:0; line-height:1.3; }
+.am-name { font-weight:600; font-size:15px; }
+.am-sub { color:var(--muted); font-size:12.5px; }
+.am-addr { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:2px 6px 8px; padding:9px 10px 9px 12px; border-radius:10px; background:var(--panel-2); border:1px solid var(--line-2); font-size:13.5px; }
+.am-addr-btns { display:inline-flex; gap:6px; }
+.am-icon { width:30px; height:30px; display:inline-flex; align-items:center; justify-content:center; padding:0; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--muted); }
+.am-icon:hover, .am-icon:focus-visible { border-color:var(--bridge); color:var(--ink); outline:none; }
+.am-item { display:flex; align-items:center; justify-content:space-between; gap:10px; width:100%; padding:11px 12px; border:0; border-radius:9px; background:transparent; color:var(--ink); font:inherit; font-size:14.5px; text-align:left; }
+.am-item:hover, .am-item:focus-visible { background:var(--line-2); outline:none; }
+.am-item svg { color:var(--muted); }
+.am-out { color:var(--down); }
+.am-out svg { color:var(--down); }
+/* Header on a phone: the chain menu and the account pill stay compact (the wallet's logo is in the menu head; the pill keeps a lane dot). */
+@media (max-width:520px) {
+  .msel-chain { min-width:0; max-width:120px; }
+  .msel-chain .msel-btn { padding:8px 9px 8px 10px; font-size:13px; gap:6px; }
+  .wpill .wmark { display:none; }
+  .wpill.on::before { content:""; width:7px; height:7px; border-radius:50%; flex:0 0 auto; }
+  .wpill.evm.on::before { background:var(--evm); box-shadow:0 0 6px var(--evm); }
+  .wpill.sol.on::before { background:var(--sol); box-shadow:0 0 6px var(--sol); }
+}
+@media (max-width:388px) { .msel-chain .msel-btn { padding:7px 7px 7px 8px; font-size:12.5px; } .msel-chain .msel-chev { display:none; } }
+
+/* Journey steps: a numbered circle, a tick when done, a cross when failed (the Rome app's SignatureStepper). */
+.leg .dot { width:24px; height:24px; border-radius:50%; font-size:12px; font-weight:600; font-family:var(--mono); }
+.leg .stepnum { line-height:1; }
+.leg .stepdash { width:9px; height:2px; border-radius:2px; background:currentColor; }
+.atomtag { display:inline-flex; align-items:center; gap:6px; }
+.tagdot { width:6px; height:6px; border-radius:50%; background:currentColor; flex:0 0 auto; }
+.lnk-ico { margin-left:5px; opacity:.8; }
+.lnk-arrow { margin-left:6px; vertical-align:-2px; }
+/* Flip: a round button in its own row, centred between the two amount boxes (the Rome app's flip). */
+.swap-flip { height:auto; margin:8px 0 6px; align-items:center; }
+.swap-flip button { width:36px; height:36px; border-radius:50%; margin:0; border:1px solid var(--line); color:var(--bridge); display:inline-grid; place-items:center; }
+.swap-flip button:hover { transform:none; border-color:var(--bridge); }
+.swap-flip button svg { transition:transform .2s var(--ease); }
+.swap-flip button:hover svg { transform:rotate(180deg); }
+.flip-inline { display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px; padding:0; border-radius:50%; border:1px solid var(--line); background:var(--panel-3); color:var(--bridge); }
+.flip-inline:hover, .flip-inline:focus-visible { border-color:var(--bridge); outline:none; }
+.market-select .market-caret { color:var(--muted); font-size:inherit; }
+
+/* Fee-tier row and the best-price tag. */
+.tier-row { display:flex; gap:6px; flex-wrap:wrap; }
+.best-badge { white-space:nowrap; margin-left:7px; padding:1px 6px; border-radius:999px; background:rgba(180,92,230,.2); color:var(--ink); font-family:var(--sans); font-size:10.5px; font-weight:600; letter-spacing:.02em; text-transform:uppercase; vertical-align:1px; }
+@media (max-width:520px) { .tier-row { gap:4px; } .tier-row .tier-chip { padding:6px 8px; font-size:12.5px; } .tier-row .best-badge { margin-left:4px; padding:1px 5px; font-size:9.5px; } }
+@media (max-width:360px) { .tier-row { gap:3px; } .tier-row .tier-chip { padding:6px 6px; font-size:12px; } .tier-row .best-badge { margin-left:3px; padding:1px 4px; font-size:9px; } }
+@media (max-width:340px) { .tier-row { gap:2px; } .tier-row .tier-chip { padding:6px 5px; font-size:11.5px; } .tier-row .best-badge { margin-left:2px; padding:1px 3px; font-size:8.5px; } }
+.tier-chip { white-space:nowrap; }
+.pf .side { white-space:nowrap; }
+.pf .rowhead { gap:8px 14px; align-items:center; flex-wrap:wrap; }
+.pf-chip { min-width:0; margin-left:auto; } .pf-chip .mono { white-space:nowrap; }
+@media (max-width:420px) { .pf .rowhead { gap:8px 10px; } .pf-chip { gap:6px; padding:7px 10px; } .pf-chip > svg:first-child { display:none; } }
+
+/* Priority fee: a boxed chip with a chevron, opening a small popover (the Rome app's Slippage chip). */
+.pf { position:relative; }
+.pf-chip { display:inline-flex; align-items:center; gap:8px; max-width:100%; padding:7px 12px; border-radius:999px; border:1px solid var(--line); background:var(--panel-2); color:var(--ink); font:inherit; font-size:13px; }
+.pf-chip:hover, .pf-chip:focus-visible, .pf-chip[aria-expanded="true"] { border-color:var(--bridge); outline:none; }
+.pf-chip svg { color:var(--muted); flex:0 0 auto; }
+.pf-chev { transition:transform .16s var(--ease); } .pf-chip[aria-expanded="true"] .pf-chev { transform:rotate(180deg); }
+.pf-pop { position:absolute; z-index:20; right:0; top:calc(100% + 6px); width:min(320px,100%); padding:12px; border-radius:12px; border:1px solid var(--line); background:var(--panel); box-shadow:0 18px 48px rgba(0,0,0,.45); display:flex; flex-direction:column; gap:10px; }
+.pf-pop .seg-ctrl { width:100%; } .pf-pop .seg { flex:1; text-transform:capitalize; padding:7px 10px; }
+.pf-custom { display:flex; align-items:center; gap:10px; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--panel-2); }
+.pf-custom:focus-within { border-color:var(--bridge); }
+.pf-custom input { flex:1; min-width:0; border:0; outline:0; background:transparent; color:var(--ink); font-family:var(--mono); font-size:16px; }
+.pf-help { font-size:12.5px; color:var(--faint); line-height:1.45; }
+/* Swap card: the trade's rate line (click to invert), the dollar line in the review, and phone-sized tap heights. */
+[data-testid="swap-settings"] .pf-pop { width:min(310px, calc(100vw - 32px)); }
+[data-testid="swap-settings"] .pf-pop .seg { padding:7px 6px; letter-spacing:0; white-space:nowrap; }
+.rate-line { display:inline-flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; margin-top:8px; padding:4px 2px; border:0; background:none; color:var(--ink); font:inherit; font-size:13.5px; text-align:left; cursor:pointer; }
+.rate-line:hover .rate-flip, .rate-line:focus-visible .rate-flip { color:var(--ink); }
+.rate-usd { color:var(--muted); } .rate-flip { color:var(--bridge); }
+.meta .rate-line { margin:0; padding:0; justify-content:flex-end; text-align:right; }
+.amount-row input[data-fit], .tokenrow .amt[data-fit] { font-size:var(--amt-size, 30px) !important; }
+/* Limit and DCA: the same field shapes as Market (summary rows, dollar lines), a wrapping schedule, a one-line "use market" link. */
+[data-testid="orders-form"] .tokenrow .lbl { flex-wrap:wrap; gap:4px 12px; align-items:center; }
+[data-testid="orders-form"] .tokenrow .lbl > span:first-child, [data-testid="orders-form"] .balance-row span, [data-testid="orders-form"] .rowhead .side { white-space:nowrap; }
+[data-testid="orders-form"] .balance-row { flex-wrap:wrap; gap:6px 8px; }
+[data-testid="orders-form"] .rowhead { flex-wrap:wrap; gap:6px 12px; }
+[data-testid="orders-form"] .route { font-size:14px; display:flex; flex-direction:column; gap:2px; }
+[data-testid="orders-form"] .route .r { align-items:baseline; padding:5px 0; }
+[data-testid="orders-form"] .route .r b { font-family:var(--mono); font-weight:400; text-align:right; }
+.r-val { display:flex; flex-direction:column; align-items:flex-end; }
+.usd-line { margin-top:4px; min-height:1.2em; font-size:13.5px; color:var(--fg3); font-family:var(--font-mono); text-align:right; }
+.usd-inline { font-size:12.5px; color:var(--muted); font-family:var(--font-mono); }
+.use-market { border:0; background:none; padding:0; font:inherit; font-size:13.5px; color:var(--bridge); cursor:pointer; white-space:nowrap; }
+.use-market:hover, .use-market:focus-visible { text-decoration:underline; outline:none; }
+.use-market.tp-link:focus-visible { outline:2px solid var(--bridge); outline-offset:2px; border-radius:4px; }
+.sched { display:flex; flex-wrap:wrap; gap:10px 14px; align-items:flex-end; padding:12px 14px; border:1px solid var(--line); border-radius:14px; background:var(--panel-2); }
+.sched-f { display:flex; flex-direction:column; gap:4px; }
+.sched-f input { width:76px; padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--panel); color:var(--ink); font-family:var(--font-mono); font-size:16px; outline:none; }
+.sched-f input:focus { border-color:var(--bridge); }
+.sched-units { display:flex; gap:4px; flex-wrap:wrap; }
+.review-usd { display:block; font-size:12.5px; color:var(--muted); }
+@media (max-width:520px) {
+  [data-testid="swap-card"] .balance-row button, [data-testid="swap-card"] .tier-row .tier-chip, [data-testid="swap-card"] .tier-chip { min-height:36px; }
+  [data-testid="swap-card"] .balance-row button { padding:3px 12px; }
+  [data-testid="swap-card"] .rowhead { flex-wrap:wrap; gap:6px 10px; }
+  [data-testid="swap-card"] .rowhead .side { white-space:nowrap; }
+}
+.act-what .tip > span { display:flex; align-items:center; flex-wrap:wrap; gap:4px 6px; }
+.journey-toggle { display:inline-flex; align-items:center; gap:5px; }
+.jt-chev { transition:transform .16s var(--ease); } .jt-chev.up { transform:rotate(180deg); }
+.card-arrow { color:var(--bridge); flex:0 0 auto; }
+.back-link { display:inline-flex; align-items:center; gap:6px; }
+.sort-mark { display:inline-flex; width:14px; margin-left:4px; vertical-align:middle; }
+.sort-mark .up { transform:rotate(180deg); }
+.sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+.ext-link { display:inline-flex; align-items:center; gap:5px; }
+.ext-link .ico { opacity:.75; }
+
+/* Wallet chooser rows: logo, name and where it was found, what a tap does. */
+.chooser-item { text-decoration:none; }
+.chooser-item .wmark { border-radius:8px; }
+.ci-text { display:flex; flex-direction:column; min-width:0; flex:1; line-height:1.3; }
+.ci-name { font-size:15.5px; font-weight:600; }
+.ci-sub { font-size:12.5px; font-weight:400; color:var(--muted); }
+.ci-chev { color:var(--muted); }
+.ci-act { display:inline-flex; align-items:center; gap:5px; font-size:13.5px; font-weight:600; color:var(--bridge); }
+.account-menu { width:min(320px, calc(100vw - 32px)); }
+/* On a phone the menu hangs from the header bar (the nearest positioned box), not from the pill, so it never runs off the left edge. */
+@media (max-width:720px) { .account-root { position:static; } .account-menu { right:16px; top:calc(100% - 2px); } }
+
+/* ── liquidity: pool page and range screen ── */
+.liq-hint { margin-top:10px; font-size:13.5px; line-height:1.5; color:var(--muted); }
+.liq-hint a, .liq-link { color:var(--bridge); background:none; border:0; padding:0; cursor:pointer; font:inherit; font-weight:600; }
+.liq-usd { color:var(--muted); font-weight:400; }
+.liq-flip { margin-left:8px; width:26px; height:26px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--muted); display:inline-flex; align-items:center; justify-content:center; vertical-align:middle; cursor:pointer; padding:0; }
+.liq-flip:hover { border-color:var(--bridge); color:var(--ink); }
+.liq-lane-bar span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.liq-tiers { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+.liq-tier { display:inline-flex; flex-direction:column; gap:2px; padding:8px 14px; border-radius:12px; border:1px solid var(--line); background:var(--panel-2); color:var(--muted); font-size:12.5px; text-decoration:none; }
+.liq-tier b { font-family:var(--mono); font-size:13.5px; color:var(--ink); }
+.liq-tier[aria-current="page"] { border-color:var(--bridge); }
+.liq-tier:hover { border-color:var(--bridge); }
+@media (max-width:1000px) { .detail-grid > .swapcard { order:-1; } }
+.poscard .pos-holds { font-size:12.5px; color:var(--muted); margin-top:3px; font-family:var(--mono); }
+.chip[aria-pressed="true"] { border-color:var(--bridge); color:var(--ink); background:var(--panel); }
+.an-state { text-align:center; padding:48px 20px; }
+.an-state b { display:inline-flex; align-items:center; gap:8px; font-size:17px; color:var(--ink); }
+.an-state p { color:var(--muted); font-size:14.5px; margin:8px 0 14px; }
+.an-ico { vertical-align:-3px; }
+.an-skel { height:18px; border-radius:8px; background:var(--panel-2); animation:an-pulse 1.4s ease-in-out infinite; }
+@keyframes an-pulse { 0%,100% { opacity:.55; } 50% { opacity:1; } }
+/* The pool-against-market line (components/MarketGap.tsx): amber, information only. */
+.mkt-gap { margin-top: 10px; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--warn); color: var(--warn); background: var(--panel-2); font-size: 13.5px; line-height: 1.5; }
+.mkt-gap b { font-weight: 600; }
+/* The network in the header: a read-only chip on a one-chain deployment, a "testnet" tag beside the name in the chain menu. */
+.net-chip { display:inline-flex; align-items:center; height:32px; padding:0 12px; border-radius:999px; border:1px solid var(--line); background:var(--panel-2); color:var(--muted); font-size:12.5px; font-weight:600; white-space:nowrap; }
+.net-tag { margin-left:6px; font-size:10px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--faint); }
+@media (max-width:1240px) { .msel-btn .net-tag { display:none; } }
+/* Phone width: the name, and a small "testnet" under it, so neither is cut; only a very long name is ellipsised. */
+@media (max-width:720px) {
+  .net-chip { flex-direction:column; align-items:flex-start; justify-content:center; gap:1px; height:36px; max-width:112px; padding:0 10px; line-height:1.1; font-size:12.5px; }
+  .net-name { max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+  .net-chip .net-tag { margin-left:0; font-size:9px; letter-spacing:.07em; }
+}
+/* A header control that is still being read (the remembered wallet is being restored): a grey pill of the same size. */
+.wpill-skel { display:inline-block; width:128px; background:var(--panel-2); border:1px solid var(--line); opacity:.7; animation:skelpulse 1.2s ease-in-out infinite; }
+@keyframes skelpulse { 50% { opacity:.4; } }
+@media (prefers-reduced-motion: reduce) { .wpill-skel { animation:none; } }
+@media (max-width:433px) { .wpill-skel { width:96px; } }
+/* Phone header controls draw at 36 px but take a 44 px touch: the hit area grows, the drawn size and the header fit do not change. */
+@media (max-width:433px) {
+  .menu-btn, .connect-btn, .wpill, .msel-chain .msel-btn { position:relative; }
+  .menu-btn::before, .connect-btn::before, .wpill::before, .msel-chain .msel-btn::before { content:""; position:absolute; left:-2px; right:-2px; top:50%; height:44px; transform:translateY(-50%); }
+}
+/* The wallet is on another network: an amber dot on the wallet pill and a line with "Switch network" in the account menu. */
+.warn-dot { width:8px; height:8px; border-radius:50%; background:var(--warn); flex:none; }
+.am-warn { display:flex; flex-direction:column; gap:8px; margin:6px 0; padding:10px 12px; border-radius:12px; border:1px solid var(--warn); color:var(--warn); font-size:13.5px; line-height:1.45; }
+.am-warn .btn { align-self:flex-start; padding:8px 14px; font-size:13.5px; }

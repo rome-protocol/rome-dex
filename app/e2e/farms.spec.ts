@@ -6,8 +6,8 @@
  * input. No backend signer is involved; every action goes through the user's
  * wallet only.
  */
-import { test, expect } from "@playwright/test";
-import { collectErrors } from "./helpers";
+import { test, expect } from "./fixtures";
+import { collectErrors, connectWallet } from "./helpers";
 
 test.describe("Farms screen", () => {
   test("renders heading + farm card with stats, no errors", async ({ page }) => {
@@ -49,7 +49,7 @@ test.describe("Farms screen", () => {
   });
 });
 
-// ── Balance-aware staking (live-user report 2026-07-09) ──────────────────────
+// ── Balance-aware staking (live-user report) ──────────────────────
 // Staking with zero LP produced raw on-chain errors on both lanes (the stake
 // button never read the wallet's real LP balance). The button now gates on it
 // and says what to do instead of letting the chain reject.
@@ -69,7 +69,7 @@ async function connectSolanaAs(page: import("@playwright/test").Page, pk: string
 }
 
 function mockLpBalance(page: import("@playwright/test").Page, amountRaw: string | null) {
-  return page.route((url) => url.hostname.includes("api.devnet.solana.com"), async (route) => {
+  return page.route((url) => url.pathname === "/rpc", async (route) => {
     const body = route.request().postDataJSON() as { method?: string; id?: number } | null;
     if (body?.method === "getTokenAccountBalance") {
       const value = amountRaw == null
@@ -88,9 +88,9 @@ test.describe("Farms — balance-aware staking", () => {
 
   test("zero LP → Stake gated with add-liquidity guidance, nothing submitted", async ({ page }) => {
     await connectSolanaAs(page, PK);
-    await mockLpBalance(page, null); // no LP ATA at all — a returning LP's exact state
+    await mockLpBalance(page, null); // no LP ATA at all — the exact state of the report
     await page.goto("/farms");
-    await page.getByTestId("wallet-pill-solana").click();
+    await connectWallet(page, "solana");
     const card = page.getByTestId("farm-card").first();
     await card.getByTestId("farm-stake-input").fill("1");
     await expect(card.getByTestId("farm-stake-btn")).toBeDisabled();
@@ -101,7 +101,7 @@ test.describe("Farms — balance-aware staking", () => {
     await connectSolanaAs(page, PK);
     await mockLpBalance(page, "5000000"); // 5 LP
     await page.goto("/farms");
-    await page.getByTestId("wallet-pill-solana").click();
+    await connectWallet(page, "solana");
     const card = page.getByTestId("farm-card").first();
     await expect(card.getByTestId("farm-lp-available")).toContainText("5", { timeout: 15_000 });
     await card.getByTestId("farm-stake-input").fill("10");
@@ -109,5 +109,23 @@ test.describe("Farms — balance-aware staking", () => {
     await expect(card.getByTestId("farm-stake-btn")).toContainText(/not enough lp/i);
     await card.getByTestId("farm-stake-input").fill("1");
     await expect(card.getByTestId("farm-stake-btn")).toBeEnabled();
+  });
+  test("a failed read is shown as unknown, never as an empty balance", async ({ page }) => {
+    await connectSolanaAs(page, PK);
+    await page.route((url) => url.pathname === "/rpc", async (route) => {
+      const body = route.request().postDataJSON() as { method?: string } | null;
+      if (body?.method === "getTokenAccountBalance") return route.fulfill({ status: 500, body: "boom" });
+      return route.fallback();
+    });
+    await page.goto("/farms");
+    await connectWallet(page, "solana");
+    const card = page.getByTestId("farm-card").first();
+    await expect(page.getByTestId("farm-read-err")).toContainText(/could not be read/i, { timeout: 15_000 });
+    await expect(card.getByTestId("farm-lp-available")).toContainText(/could not be read/i);
+    await expect(card.getByTestId("farm-staked")).toHaveText("—");
+    await expect(card.getByTestId("farm-lp-note")).toHaveCount(0);
+    await card.getByTestId("farm-stake-input").fill("1");
+    await expect(card.getByTestId("farm-stake-btn")).toBeDisabled();
+    await expect(card.getByTestId("farm-stake-btn")).not.toContainText(/no lp to stake/i);
   });
 });

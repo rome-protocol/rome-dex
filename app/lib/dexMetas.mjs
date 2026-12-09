@@ -1,8 +1,7 @@
 // Pure SwapV2 CPI account-meta builders — extracted from walletActions.ts
 // so the account lists are node-testable (same pattern as lib/chains/
-// core.mjs). Keep this file, contracts/src/RomeDexRouter.sol, and
-// sdk/rome-dex.ts in sync on any account-list change — all three encode
-// the same on-chain ABI (program/src/instruction.rs).
+// core.mjs). Keep this file and sdk/rome-dex.ts in sync on any
+// account-list change — both encode the same on-chain ABI (program/src/instruction.rs).
 //
 // `pubkey` values are passed through untouched — this module doesn't know
 // or care whether a caller uses a string, a web3.js PublicKey, or anything

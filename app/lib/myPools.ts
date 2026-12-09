@@ -10,7 +10,7 @@
 
 import { Connection, PublicKey } from "@solana/web3.js";
 import { getAccount, TOKEN_PROGRAM_ID } from "@solana/spl-token";
-import { decodeSwapV2, reservesFromVaults } from "./swapState.mjs";
+import { decodeSwapV2, reservesFromVaults, quoteFeesFor } from "./swapState.mjs";
 
 export interface MyPool {
   kind: "simple" | "clmm";
@@ -78,6 +78,9 @@ function safeLocalStorage(): Storage | null {
 export interface MyPoolState {
   reserveA: bigint;
   reserveB: bigint;
+  /** The pool's STORED fee split (what a swap will charge), or null when the
+   *  state account did not decode. Quote with these, not a static tier table. */
+  fees: { tradeNum: bigint; tradeDen: bigint; ownerNum: bigint; ownerDen: bigint } | null;
 }
 
 /** Read a created pool's live LP-owned reserves client-side (vaults are the
@@ -89,22 +92,27 @@ export interface MyPoolState {
  *  (null stateInfo or a non-v2 account) — reservesFromVaults fails closed
  *  on a null decode rather than falling back to the raw vault, so a
  *  transient RPC failure of the state read can't reprice this pool while
- *  its vault reads still succeed. */
-export async function readMyPoolState(entry: MyPool, solanaRpc: string): Promise<MyPoolState> {
+ *  its vault reads still succeed. `strict` (the pool page, which shows the
+ *  figure as a fact): any failed read throws instead of answering 0. */
+export async function readMyPoolState(entry: MyPool, solanaRpc: string, opts: { strict?: boolean } = {}): Promise<MyPoolState> {
   const conn = new Connection(solanaRpc, "confirmed");
+  const strict = opts.strict === true;
   const one = async (v: string) => {
     try {
       return (await getAccount(conn, new PublicKey(v), "confirmed", TOKEN_PROGRAM_ID)).amount;
-    } catch {
+    } catch (e) {
+      if (strict) throw e;
       return 0n;
     }
   };
   const [vaultA, vaultB, stateInfo] = await Promise.all([
     one(entry.vaultA),
     one(entry.vaultB),
-    conn.getAccountInfo(new PublicKey(entry.pool)).catch(() => null),
+    strict ? conn.getAccountInfo(new PublicKey(entry.pool)) : conn.getAccountInfo(new PublicKey(entry.pool)).catch(() => null),
   ]);
   const decoded = stateInfo ? decodeSwapV2(stateInfo.data) : null;
+  if (strict && !decoded) throw new Error("pool state not read");
   const { reserveA, reserveB } = reservesFromVaults({ vaultA, vaultB, decoded });
-  return { reserveA, reserveB };
+  const fees = quoteFeesFor(decoded, null);
+  return { reserveA, reserveB, fees };
 }

@@ -1,13 +1,7 @@
-//! CLMM instruction processing — a thin account-validation wrapper over the
-//! host-tested [`crate::engine`].
+//! Instruction processing: account validation around [`crate::engine`].
 //!
-//! Trust model (orders-program posture): the token program is pinned to SPL
-//! Token; every vault / position / tick-array account is matched against the
-//! program-owned state it must correspond to (never trusted from the caller);
-//! pool vaults are the pool PDA's ATAs (verified derivation, so no attacker-
-//! seeded delegate/close-authority surface); state is packed before any CPI.
-//! Owner-gated paths take the owner as ONE signer — authority-agnostic for
-//! the dual-lane seam.
+//! The token program is pinned to SPL Token, every vault, position and tick array is matched
+//! against program-owned state, and state is packed before any token CPI.
 
 use {
     crate::{
@@ -19,8 +13,8 @@ use {
         instruction::ClmmInstruction,
         state::{
             check_tick, pack_tick_array_header, tick_array_start_index, unpack_tick_array_header,
-            Pool, Position, POOL_LEN, POOL_SEED, POSITION_LEN, POSITION_SEED, TICK_ARRAY_LEN,
-            TICK_ARRAY_SEED, TICK_ARRAY_SIZE,
+            Pool, Position, BITMAP_LEN, POOL_LEN, POOL_SEED, POSITION_LEN, POSITION_SEED,
+            TICK_ARRAY_LEN, TICK_ARRAY_SEED, TICK_ARRAY_SIZE,
         },
     },
     solana_program::{
@@ -31,26 +25,20 @@ use {
         program_pack::Pack,
         pubkey::Pubkey,
         rent::Rent,
-        system_instruction,
+        system_instruction, system_program,
         sysvar::Sysvar,
     },
 };
 
-/// The SPL Associated Token Account program (vault-derivation pin).
+/// The SPL Associated Token Account program.
 pub const ATA_PROGRAM_ID: Pubkey =
     solana_program::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
-/// Hard cap on the pool fee: 10% (100_000 pips). Retained as public API /
-/// documentation of the ceiling; every entry in [`POOL_TIERS`] sits far
-/// below it, so table membership alone already enforces it — see
-/// `check_pool_params`.
-pub const MAX_FEE_PIPS: u32 = 100_000;
-
-/// Permitted (fee_pips, tick_spacing) pairs. Mirrors the client table in
-/// app/lib/clmm-create.ts and the UV3 convention: tighter fee, tighter spacing.
-/// Spacing is NOT part of the pool PDA seed, so the first creator of a
-/// (pair, fee) fixes it permanently — an unbounded value is unrecoverable.
+/// Permitted `(fee_pips, tick_spacing)` pairs; spacing is not in the pool seed, so this table fixes it per fee.
 const POOL_TIERS: &[(u32, u16)] = &[(500, 8), (3000, 64), (10000, 128)];
+
+/// Tick arrays one swap may carry; a path that needs more stops with `InvalidTickArraySequence`.
+const MAX_SWAP_ARRAYS: usize = 3;
 
 /// CLMM instruction processor.
 pub struct Processor;
@@ -96,6 +84,7 @@ impl Processor {
                     sqrt_price_limit,
                 )
             }
+            ClmmInstruction::SetPrice { sqrt_price } => Self::set_price(program_id, accounts, sqrt_price),
         }
     }
 
@@ -120,7 +109,7 @@ impl Processor {
             return Err(ProgramError::MissingRequiredSignature);
         }
         check_pool_params(fee_pips, tick_spacing, sqrt_price)?;
-        // Canonical mint order de-duplicates the (pair, fee) space.
+        // Canonical mint order: one pool per pair and fee.
         if mint_0_ai.key.as_ref() >= mint_1_ai.key.as_ref() {
             return Err(ClmmError::InvalidParams.into());
         }
@@ -136,8 +125,7 @@ impl Processor {
             return Err(ClmmError::AlreadyInitialized.into());
         }
 
-        // Vaults must be the pool PDA's ATAs: deterministic addresses, created
-        // by the standard ATA path (no delegate / close-authority surface).
+        // Vaults must be the pool PDA's ATAs.
         for (vault_ai, mint_ai) in [(vault_0_ai, mint_0_ai), (vault_1_ai, mint_1_ai)] {
             let (want, _) = Pubkey::find_program_address(
                 &[pool_ai.key.as_ref(), spl_token::id().as_ref(), mint_ai.key.as_ref()],
@@ -170,7 +158,17 @@ impl Processor {
             liquidity: 0,
             fee_growth_global_0: 0,
             fee_growth_global_1: 0,
+            position_liquidity: 0,
+            tick_array_bitmap: [0; BITMAP_LEN],
         };
+        pool.pack(&mut pool_ai.data.borrow_mut());
+        Ok(())
+    }
+
+    fn set_price(program_id: &Pubkey, accounts: &[AccountInfo], sqrt_price: u128) -> ProgramResult {
+        let pool_ai = next_account_info(&mut accounts.iter())?;
+        let mut pool = Self::load_pool(program_id, pool_ai)?;
+        engine::set_price(&mut pool, sqrt_price)?;
         pool.pack(&mut pool_ai.data.borrow_mut());
         Ok(())
     }
@@ -191,7 +189,7 @@ impl Processor {
             return Err(ProgramError::MissingRequiredSignature);
         }
         let pool = Self::load_pool(program_id, pool_ai)?;
-        // Aligned to the array span and overlapping the usable tick band.
+        // Aligned to the array span and overlapping the usable band.
         let span = TICK_ARRAY_SIZE as i32 * pool.tick_spacing as i32;
         if tick_array_start_index(start_tick_index, pool.tick_spacing) != start_tick_index
             || start_tick_index > MAX_TICK
@@ -298,8 +296,7 @@ impl Processor {
         Ok(())
     }
 
-    /// Shared Increase/Decrease path. `liquidity_delta` signed; for a decrease
-    /// the two bounds are minimums, for an increase maximums.
+    /// Shared increase and decrease path; the bounds are maximums for an increase, minimums for a decrease.
     fn modify_liquidity(
         program_id: &Pubkey,
         accounts: &[AccountInfo],
@@ -332,8 +329,7 @@ impl Processor {
             return Err(ClmmError::InvalidTokenAccount.into());
         }
 
-        // Tick arrays: program-owned, belong to this pool; window built from
-        // their self-declared starts (same account may back both bounds).
+        // One array may back both bounds.
         let (amount_0, amount_1) = {
             let same = ta_lower_ai.key == ta_upper_ai.key;
             let mut d_lower = Self::checked_array_data(program_id, pool_ai, ta_lower_ai)?;
@@ -354,7 +350,6 @@ impl Processor {
         let amount_0 = u64::try_from(amount_0).map_err(|_| ClmmError::MathOverflow)?;
         let amount_1 = u64::try_from(amount_1).map_err(|_| ClmmError::MathOverflow)?;
 
-        // Slippage bounds: pay-in capped above, pay-out floored below.
         let within = if liquidity_delta >= 0 {
             amount_0 <= bound_0 && amount_1 <= bound_1
         } else {
@@ -364,7 +359,7 @@ impl Processor {
             return Err(ClmmError::SlippageExceeded.into());
         }
 
-        // Effects first: persist state, then move tokens.
+        // State is persisted before any token transfer.
         pool.pack(&mut pool_ai.data.borrow_mut());
         position.pack(&mut position_ai.data.borrow_mut());
 
@@ -432,7 +427,6 @@ impl Processor {
         }
 
         let (owed_0, owed_1) = (position.tokens_owed_0, position.tokens_owed_1);
-        // Effects first.
         position.tokens_owed_0 = 0;
         position.tokens_owed_1 = 0;
         position.pack(&mut position_ai.data.borrow_mut());
@@ -458,7 +452,7 @@ impl Processor {
         if position.liquidity != 0 || position.tokens_owed_0 != 0 || position.tokens_owed_1 != 0 {
             return Err(ClmmError::InvalidParams.into());
         }
-        // Drain rent to the owner and hand the account back to the runtime.
+        // Return the rent to the owner and release the account.
         let rent = position_ai.lamports();
         **owner_ai.try_borrow_mut_lamports()? = owner_ai
             .lamports()
@@ -466,6 +460,7 @@ impl Processor {
             .ok_or(ClmmError::MathOverflow)?;
         **position_ai.try_borrow_mut_lamports()? = 0;
         position_ai.resize(0)?;
+        position_ai.assign(&system_program::id());
         Ok(())
     }
 
@@ -495,11 +490,12 @@ impl Processor {
         if *vault_0_ai.key != pool.vault_0 || *vault_1_ai.key != pool.vault_1 {
             return Err(ClmmError::InvalidTokenAccount.into());
         }
-        if tick_array_ais.is_empty() || tick_array_ais.len() > 3 {
+        if tick_array_ais.len() > MAX_SWAP_ARRAYS {
             return Err(ClmmError::InvalidTickArraySequence.into());
         }
-        for w in tick_array_ais.windows(2) {
-            if w[0].key == w[1].key {
+        // A repeated account would be written back twice from separate copies.
+        for (i, a) in tick_array_ais.iter().enumerate() {
+            if tick_array_ais[..i].iter().any(|b| b.key == a.key) {
                 return Err(ClmmError::InvalidTickArraySequence.into());
             }
         }
@@ -521,7 +517,7 @@ impl Processor {
             return Err(ClmmError::SlippageExceeded.into());
         }
 
-        // Effects first: persist the pool, then move tokens.
+        // State is persisted before any token transfer.
         pool.sqrt_price = outcome.sqrt_price;
         pool.current_tick = outcome.current_tick;
         pool.liquidity = outcome.liquidity;
@@ -572,11 +568,8 @@ impl Processor {
         Ok(())
     }
 
-    /// Create a program-owned PDA account, robust to lamport pre-funding: a
-    /// bare `create_account` fails if the address already holds lamports, and
-    /// pool / tick-array / position addresses are CANONICAL — an attacker
-    /// donating 1 lamport would otherwise brick that address forever. Top up
-    /// to rent-exemption, then allocate + assign (PDA signs).
+    /// Create a program-owned PDA account. If the address already holds lamports (a donation),
+    /// top up to rent exemption, then allocate and assign, since `create_account` would fail.
     fn create_pda_account<'a>(
         payer_ai: &AccountInfo<'a>,
         target_ai: &AccountInfo<'a>,
@@ -618,9 +611,7 @@ impl Processor {
         )
     }
 
-    // ── helpers ──────────────────────────────────────────────────────────────
-
-    /// Load + validate a program-owned, initialized pool.
+    /// Load a program-owned, initialized pool.
     fn load_pool(program_id: &Pubkey, pool_ai: &AccountInfo) -> Result<Pool, ProgramError> {
         if pool_ai.owner != program_id {
             return Err(ProgramError::IllegalOwner);
@@ -632,7 +623,7 @@ impl Processor {
         Ok(pool)
     }
 
-    /// Load + validate a program-owned, initialized position.
+    /// Load a program-owned, initialized position.
     fn load_position(
         program_id: &Pubkey,
         position_ai: &AccountInfo,
@@ -647,10 +638,7 @@ impl Processor {
         Ok(position)
     }
 
-    /// Validate a tick-array account (program-owned, belongs to `pool_ai`) and
-    /// copy its data out for the engine (written back by the caller's scope —
-    /// see `write_back_array`). Copy-in/copy-out keeps borrow scopes trivial
-    /// when the same account backs both position bounds.
+    /// Check a tick-array account is program-owned, is the PDA of its own header for `pool_ai`, and copy its data out.
     fn checked_array_data<'a, 'info>(
         program_id: &Pubkey,
         pool_ai: &AccountInfo<'info>,
@@ -660,14 +648,22 @@ impl Processor {
             return Err(ProgramError::IllegalOwner);
         }
         let data = ta_ai.data.borrow().to_vec();
-        let (_, pool, _) = unpack_tick_array_header(&data)?;
+        let (bump, pool, start) = unpack_tick_array_header(&data)?;
         if pool != *pool_ai.key {
             return Err(ClmmError::InvalidTokenAccount.into());
+        }
+        let address = Pubkey::create_program_address(
+            &[TICK_ARRAY_SEED, pool_ai.key.as_ref(), &start.to_le_bytes(), &[bump]],
+            program_id,
+        )
+        .map_err(|_| ClmmError::AddressMismatch)?;
+        if address != *ta_ai.key {
+            return Err(ClmmError::AddressMismatch.into());
         }
         Ok(TickArrayGuard { ai: ta_ai, data })
     }
 
-    /// Move `amount` out of a pool vault (pool PDA signs).
+    /// Move `amount` out of a pool vault, signed by the pool PDA.
     fn vault_transfer<'a>(
         pool: &Pool,
         token_program_ai: &AccountInfo<'a>,
@@ -699,11 +695,8 @@ impl Processor {
     }
 }
 
-/// Owned copy of a tick-array account's data that writes itself back into the
-/// account when dropped (after the engine mutated it). Copy-in/copy-out keeps
-/// borrow scopes trivial when one account backs both position bounds; a
-/// failed instruction reverts wholesale, so the unconditional write-back is
-/// safe.
+/// Copy of a tick-array account's data, written back on drop. A failed instruction reverts
+/// wholesale, so the write-back is unconditional.
 struct TickArrayGuard<'a, 'info> {
     ai: &'a AccountInfo<'info>,
     data: Vec<u8>,
@@ -728,7 +721,7 @@ impl Drop for TickArrayGuard<'_, '_> {
     }
 }
 
-/// Reject a token program that isn't SPL Token (the arbitrary-CPI class).
+/// Errors unless `key` is the SPL Token program.
 pub fn check_token_program(key: &Pubkey) -> ProgramResult {
     if *key != spl_token::id() {
         return Err(ClmmError::IncorrectTokenProgram.into());
@@ -736,7 +729,7 @@ pub fn check_token_program(key: &Pubkey) -> ProgramResult {
     Ok(())
 }
 
-/// Pool-creation parameter domain.
+/// Errors unless the tier is in `POOL_TIERS` and `sqrt_price` is within the band.
 pub fn check_pool_params(fee_pips: u32, tick_spacing: u16, sqrt_price: u128) -> ProgramResult {
     if !POOL_TIERS.contains(&(fee_pips, tick_spacing)) {
         return Err(ClmmError::InvalidParams.into());
@@ -747,7 +740,7 @@ pub fn check_pool_params(fee_pips: u32, tick_spacing: u16, sqrt_price: u128) -> 
     Ok(())
 }
 
-/// A zero `sqrt_price_limit` means "no bound": the band edge for the direction.
+/// `sqrt_price_limit`, or the band edge for the direction if it is zero.
 pub fn default_limit(zero_for_one: bool, sqrt_price_limit: u128) -> u128 {
     if sqrt_price_limit != 0 {
         sqrt_price_limit
@@ -758,41 +751,4 @@ pub fn default_limit(zero_for_one: bool, sqrt_price_limit: u128) -> u128 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn token_program_pinned_to_spl() {
-        assert!(check_token_program(&spl_token::id()).is_ok());
-        let err = check_token_program(&Pubkey::new_unique()).unwrap_err();
-        assert_eq!(err, ClmmError::IncorrectTokenProgram.into());
-    }
-
-    #[test]
-    fn pool_params_domain() {
-        assert!(check_pool_params(3000, 64, 1 << 64).is_ok());
-        assert!(check_pool_params(0, 1, MIN_SQRT_PRICE).is_err(), "zero-fee pool no longer allowed: not in the table");
-        assert_eq!(
-            check_pool_params(MAX_FEE_PIPS + 1, 64, 1 << 64).unwrap_err(),
-            ClmmError::InvalidParams.into()
-        );
-        assert_eq!(
-            check_pool_params(3000, 0, 1 << 64).unwrap_err(),
-            ClmmError::InvalidParams.into()
-        );
-        assert_eq!(
-            check_pool_params(3000, 64, MAX_SQRT_PRICE + 1).unwrap_err(),
-            ClmmError::SqrtPriceOutOfBounds.into()
-        );
-        assert!(check_pool_params(3000, 1, 1 << 64).is_err(), "spacing 1 at the 0.30% tier");
-        assert!(check_pool_params(499, 8, 1 << 64).is_err(), "fee not in the table");
-    }
-
-    #[test]
-    fn limit_defaults_to_band_edge() {
-        assert_eq!(default_limit(true, 0), MIN_SQRT_PRICE);
-        assert_eq!(default_limit(false, 0), MAX_SQRT_PRICE);
-        assert_eq!(default_limit(true, 42), 42);
-    }
-}
+#[cfg(test)] mod tests;

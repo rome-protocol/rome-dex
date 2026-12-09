@@ -153,7 +153,7 @@ fn read_u64(input: &[u8]) -> Result<u64, ProgramError> {
 mod tests {
     use super::*;
 
-    // B-3: tag 6 (EmergencyUnstake) does not exist yet — RED before the fix.
+    // Tag 6 is EmergencyUnstake.
     #[test]
     fn instruction_unpack_emergency_unstake_tag6() {
         assert!(FarmInstruction::unpack(&[6]).is_ok());

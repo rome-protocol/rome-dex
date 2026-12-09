@@ -1,6 +1,6 @@
 // rome-dex CLMM off-chain quote — byte-faithful BigInt mirror of the on-chain
 // math (clmm/src/curve/{tick_math,liquidity_math,swap_math}.rs + the
-// engine::swap walk in clmm/src/engine.rs). Guarded by harness/clmm.test.mjs:
+// engine::swap walk in clmm/src/engine.rs and the tick-array bitmap of state.rs). Guarded by an on-chain test:
 // the quote must equal the realized on-chain output EXACTLY.
 //
 // Only the exact-in swap path is mirrored (what the app quotes). All rounding
@@ -120,6 +120,73 @@ const TICK_ARRAY_HEADER_LEN = 38;
 const rdU128 = (b, o) => b.readBigUInt64LE(o) | (b.readBigUInt64LE(o + 8) << 64n);
 const rdI128 = (b, o) => BigInt.asIntN(128, rdU128(b, o));
 
+// ── the tick-array bitmap (state.rs): one bit per array start in [MIN_TICK, MAX_TICK] ──
+export const MIN_TIER_SPACING = 8;
+export const BITMAP_LEN = 158;
+export const POOL_LEN = 220 + BITMAP_LEN;
+/** Tick arrays one swap may carry (processor.rs MAX_SWAP_ARRAYS). */
+export const MAX_SWAP_ARRAYS = 3;
+
+export function tickArrayCount(spacing) {
+  const span = TICK_ARRAY_SIZE * spacing;
+  return Math.floor(MAX_TICK / span) - Math.floor(MIN_TICK / span) + 1;
+}
+
+const bitsOf = (spacing) => (spacing >= MIN_TIER_SPACING ? tickArrayCount(spacing) : 0);
+
+/** The bit of the array starting at `start`, or null when no array of the band starts there. */
+export function tickArrayBit(spacing, start) {
+  const bits = bitsOf(spacing);
+  const span = TICK_ARRAY_SIZE * spacing;
+  const rel = start - Math.floor(MIN_TICK / span) * span;
+  if (bits === 0 || rel < 0 || rel % span !== 0) return null;
+  const bit = rel / span;
+  return bit < bits ? bit : null;
+}
+
+const bitSet = (pool, bit) => ((pool.tickArrayBitmap[bit >> 3] >> (bit & 7)) & 1) === 1;
+
+/** Whether the array starting at `start` holds an initialized tick. */
+export function arrayInitialized(pool, start) {
+  const bit = tickArrayBit(pool.tickSpacing, start);
+  return bit !== null && bitSet(pool, bit);
+}
+
+/** Start of the nearest array with its bit set, strictly below `start` going down or strictly above going up (null
+ *  if none). `start` need not be an array start. */
+export function nextInitializedArray(pool, start, zeroForOne) {
+  const spacing = pool.tickSpacing;
+  const bits = bitsOf(spacing);
+  if (bits === 0) return null;
+  const span = TICK_ARRAY_SIZE * spacing;
+  const first = Math.floor(MIN_TICK / span) * span;
+  const at = Math.floor((start - first) / span);
+  if (zeroForOne) {
+    for (let bit = Math.min(at - 1, bits - 1); bit >= 0; bit--) if (bitSet(pool, bit)) return first + bit * span;
+  } else {
+    for (let bit = Math.max(at + 1, 0); bit < bits; bit++) if (bitSet(pool, bit)) return first + bit * span;
+  }
+  return null;
+}
+
+/** The arrays a swap may read, nearest first: the one under the price if its bit is set and the walk reads it (going up
+ *  from the array's last slot it does not), then each next set one in the swap direction, up to MAX_SWAP_ARRAYS. The
+ *  quote says which of them the swap needs. */
+export function swapArrayStarts(pool, zeroForOne) {
+  const out = [];
+  const own = tickArrayStartIndex(pool.currentTick, pool.tickSpacing);
+  let at = own;
+  const aligned = floorDivInt(pool.currentTick, pool.tickSpacing) * pool.tickSpacing;
+  const walksOwn = zeroForOne || aligned - own < (TICK_ARRAY_SIZE - 1) * pool.tickSpacing;
+  if (walksOwn && arrayInitialized(pool, own)) out.push(own);
+  while (out.length < MAX_SWAP_ARRAYS) {
+    at = nextInitializedArray(pool, at, zeroForOne);
+    if (at === null) break;
+    out.push(at);
+  }
+  return out;
+}
+
 export function decodePool(data) {
   const b = Buffer.from(data);
   let o = 0;
@@ -136,10 +203,12 @@ export function decodePool(data) {
   const liquidity = rdU128(b, o); o += 16;
   const feeGrowthGlobal0 = rdU128(b, o); o += 16;
   const feeGrowthGlobal1 = rdU128(b, o); o += 16;
+  const positionLiquidity = rdU128(b, o); o += 16;
+  const tickArrayBitmap = Uint8Array.from(b.subarray(o, o + BITMAP_LEN)); o += BITMAP_LEN;
   return {
     isInitialized, bump, mint0, mint1, vault0, vault1,
-    feePips, tickSpacing, currentTick, sqrtPrice, liquidity,
-    feeGrowthGlobal0, feeGrowthGlobal1,
+    feePips, tickSpacing, currentTick, sqrtPrice, liquidity, positionLiquidity,
+    feeGrowthGlobal0, feeGrowthGlobal1, tickArrayBitmap,
   };
 }
 
@@ -174,32 +243,41 @@ export function tickArrayStartIndex(tick, spacing) {
 function tickAt(arrays, spacing, tick) {
   const want = tickArrayStartIndex(tick, spacing);
   const arr = arrays.find((a) => a.startTickIndex === want);
-  if (!arr) throw new Error(`tick array ${want} not in window`);
-  const slot = (tick - want) / spacing;
-  return arr.ticks[slot];
+  if (!arr) throw new Error(`tick array ${want} needed`);
+  return arr.ticks[(tick - want) / spacing];
 }
 
-function nextTarget(arrays, span, spacing, tick, zeroForOne, firstStart) {
-  if (zeroForOne) {
-    let cand = floorDivInt(tick, spacing) * spacing;
-    const windowLo = firstStart - (arrays.length - 1) * span;
-    if (cand < windowLo) throw new Error("window exhausted");
-    while (cand >= windowLo) {
-      if (tickAt(arrays, spacing, cand).liquidityGross !== 0n) return [cand, true];
-      if (cand === windowLo) return [cand, false];
-      cand -= spacing;
+// engine.rs next_target: the next spacing-aligned tick to step toward (exclusive going up, inclusive going down) and
+// whether it is initialized; with none left it is the band edge. Every array with its bit set that the walk scans is
+// pushed to `used` (first use order); one that is not in `arrays` is "needed" unless it lies wholly past `limit`.
+function nextTarget(pool, arrays, used, tick, zeroForOne, limit) {
+  const sp = pool.tickSpacing;
+  const span = TICK_ARRAY_SIZE * sp;
+  const aligned = floorDivInt(tick, sp) * sp;
+  let cand = zeroForOne ? aligned : aligned + sp;
+  let start = tickArrayStartIndex(cand, sp);
+  for (;;) {
+    if (arrayInitialized(pool, start)) {
+      // An array wholly past the limit is not read (engine.rs: not needed when absent, never crossed).
+      const near = getSqrtPriceAtTick(clampTick(cand));
+      if (zeroForOne ? near < limit : near > limit) return [zeroForOne ? MIN_TICK : MAX_TICK, false];
+      const fresh = !used.includes(start);
+      if (fresh && used.length === MAX_SWAP_ARRAYS) throw new Error(`swap needs more than ${MAX_SWAP_ARRAYS} tick arrays`);
+      const arr = arrays.find((a) => a.startTickIndex === start);
+      if (!arr) throw new Error(`tick array ${start} needed`);
+      if (fresh) used.push(start);
+      const slot = (cand - start) / sp;
+      if (zeroForOne) {
+        for (let s = slot; s >= 0; s--) if (arr.ticks[s].liquidityGross !== 0n) return [start + s * sp, true];
+      } else {
+        for (let s = slot; s < TICK_ARRAY_SIZE; s++) if (arr.ticks[s].liquidityGross !== 0n) return [start + s * sp, true];
+      }
     }
-    throw new Error("unreachable");
+    const next = nextInitializedArray(pool, start, zeroForOne);
+    if (next === null) return [zeroForOne ? MIN_TICK : MAX_TICK, false];
+    start = next;
+    cand = zeroForOne ? next + span - sp : next;
   }
-  let cand = floorDivInt(tick, spacing) * spacing + spacing;
-  const last = arrays[arrays.length - 1].startTickIndex;
-  const windowHi = last + span;
-  if (cand > windowHi) throw new Error("window exhausted");
-  while (cand < windowHi) {
-    if (tickAt(arrays, spacing, cand).liquidityGross !== 0n) return [cand, true];
-    cand += spacing;
-  }
-  return [windowHi, false];
 }
 
 const clampTick = (t) => Math.max(MIN_TICK, Math.min(MAX_TICK, t));
@@ -211,11 +289,11 @@ const clampTick = (t) => Math.max(MIN_TICK, Math.min(MAX_TICK, t));
 export const MAX_CROSSINGS_PER_SWAP = 16;
 
 /**
- * Exact-in quote over a decoded pool + tick-array window (walk order — the
- * array containing the current tick first). Mirrors engine::swap exactly,
- * including the crossings cap (`partial`/`amountInRemaining` surface a
- * capped or price-limited fill); throws "window exhausted" where the
- * program errors.
+ * Exact-in quote over a decoded pool + the tick arrays to read (any order; only arrays with their bit set are
+ * read). Mirrors engine::swap exactly, including the crossings cap (`partial`/`amountInRemaining` surface a
+ * capped or price-limited fill). `arraysUsed` lists the arrays the program reads, in first-use order: pass exactly
+ * those accounts. Throws "tick array N needed" where the program errors for a missing array, and refuses a swap
+ * that reads more than MAX_SWAP_ARRAYS.
  */
 export function quoteClmmExactInSync(pool, arrays, zeroForOne, amountIn, sqrtPriceLimit = 0n) {
   const limit = sqrtPriceLimit !== 0n ? sqrtPriceLimit : zeroForOne ? MIN_SQRT_PRICE : MAX_SQRT_PRICE;
@@ -226,11 +304,7 @@ export function quoteClmmExactInSync(pool, arrays, zeroForOne, amountIn, sqrtPri
   if (!validLimit) throw new Error("bad sqrt price limit");
 
   const spacing = pool.tickSpacing;
-  const span = TICK_ARRAY_SIZE * spacing;
-  const firstStart = arrays[0].startTickIndex;
-  if (firstStart !== tickArrayStartIndex(pool.currentTick, spacing))
-    throw new Error("arrays[0] must contain the current tick");
-
+  const used = [];
   let sqrtPrice = pool.sqrtPrice;
   let tick = pool.currentTick;
   let liquidity = pool.liquidity;
@@ -239,7 +313,8 @@ export function quoteClmmExactInSync(pool, arrays, zeroForOne, amountIn, sqrtPri
   let crossings = 0;
 
   while (remaining > 0n && sqrtPrice !== limit) {
-    const [nextTick, initialized] = nextTarget(arrays, span, spacing, tick, zeroForOne, firstStart);
+    const stepStart = sqrtPrice;
+    const [nextTick, initialized] = nextTarget(pool, arrays, used, tick, zeroForOne, limit);
     const targetSqrt = getSqrtPriceAtTick(clampTick(nextTick));
     const clamped = zeroForOne
       ? (targetSqrt > limit ? targetSqrt : limit)
@@ -267,13 +342,16 @@ export function quoteClmmExactInSync(pool, arrays, zeroForOne, amountIn, sqrtPri
       // Break AFTER the cross completes, same as engine.rs: never leave the
       // price resting on an uncrossed tick.
       if (crossings >= MAX_CROSSINGS_PER_SWAP) break;
-    } else if (sqrtPrice !== pool.sqrtPrice) {
+    } else if (sqrtPrice !== stepStart) {
+      // A step that did not move keeps the tick the last crossing set (engine.rs).
       tick = getTickAtSqrtPrice(sqrtPrice);
     }
   }
 
   return {
-    amountIn: totalIn, fee: totalFee, amountOut: totalOut, sqrtPriceAfter: sqrtPrice, tickAfter: tick,
+    amountIn: totalIn, fee: totalFee, amountOut: totalOut, sqrtPriceAfter: sqrtPrice,
+    // engine.rs keeps the stored tick inside the band
+    tickAfter: clampTick(tick), liquidityAfter: liquidity, arraysUsed: used,
     partial: remaining > 0n, amountInRemaining: remaining,
   };
 }

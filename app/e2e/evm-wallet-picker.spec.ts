@@ -1,11 +1,11 @@
-// EVM wallet picker — operator bug: "with MetaMask AND Coinbase installed it
-// opens Coinbase, no way to choose." With >1 injected EVM wallet the EVM lane
-// must offer a choice (EIP-6963 discovery); with exactly one it connects
-// directly. Providers are stubbed via addInitScript — the mock announces two
+// Wallet chooser: with >1 injected EVM wallet the ONE
+// chooser must offer a choice (EIP-6963 discovery); with exactly one wallet in
+// the browser it connects directly. Providers are stubbed via addInitScript — the mock announces two
 // EIP-6963 providers in response to eip6963:requestProvider (no real
 // extensions in CI). Mirrors solwallet.spec.ts for the Solana lane.
 
-import { test, expect, type Page } from "@playwright/test";
+import { type Page } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 const MM_EOA = "0x1111222233334444555566667777888899990000";
 const MM_SHORT = "0x1111…0000";
@@ -43,34 +43,29 @@ async function stubEip6963(page: Page, only?: "metamask" | "coinbase") {
   }, { mm: MM_EOA, cb: CB_EOA, only: only ?? null });
 }
 
-test.describe("EVM wallet picker", () => {
-  test("two wallets → picker offers both, no auto-connect, choosing MetaMask connects it", async ({ page }) => {
+test.describe("Wallet chooser — several EVM wallets", () => {
+  test("two wallets → the chooser offers both, no auto-connect, choosing MetaMask connects it", async ({ page }) => {
     await stubEip6963(page);
     await page.goto("/");
 
-    const pill = page.getByTestId("wallet-pill-evm");
-    await expect(pill).toContainText("Connect");
-    await pill.click();
+    await page.getByTestId("connect-wallet").click();
+    const chooser = page.getByTestId("wallet-chooser");
+    await expect(chooser).toBeVisible();
+    await expect(page.getByTestId("wallet-option-evm-io.metamask")).toBeVisible();
+    await expect(page.getByTestId("wallet-option-evm-com.coinbase.wallet")).toBeVisible();
+    // No auto-connect while the chooser is open.
+    await expect(page.getByTestId("wallet-account")).toHaveCount(0);
 
-    const picker = page.getByTestId("evm-wallet-picker");
-    await expect(picker).toBeVisible();
-    await expect(page.getByTestId("evm-wallet-option-io.metamask")).toBeVisible();
-    await expect(page.getByTestId("evm-wallet-option-com.coinbase.wallet")).toBeVisible();
-    // No auto-connect while the picker is open.
-    await expect(pill).toContainText("Connect");
-
-    await page.getByTestId("evm-wallet-option-io.metamask").click();
-    await expect(picker).toBeHidden();
-    await expect(pill).toContainText(MM_SHORT); // the CHOSEN wallet, not Coinbase
+    await page.getByTestId("wallet-option-evm-io.metamask").click();
+    await expect(chooser).toBeHidden();
+    await expect(page.getByTestId("wallet-account")).toContainText(MM_SHORT); // the CHOSEN wallet, not Coinbase
   });
 
-  test("single wallet → connects directly, no picker", async ({ page }) => {
+  test("single wallet in the browser → connects directly, no chooser", async ({ page }) => {
     await stubEip6963(page, "coinbase");
     await page.goto("/");
-
-    const pill = page.getByTestId("wallet-pill-evm");
-    await pill.click();
-    await expect(page.getByTestId("evm-wallet-picker")).toHaveCount(0);
-    await expect(pill).toContainText(CB_SHORT);
+    await page.getByTestId("connect-wallet").click();
+    await expect(page.getByTestId("wallet-chooser")).toHaveCount(0);
+    await expect(page.getByTestId("wallet-account")).toContainText(CB_SHORT);
   });
 });

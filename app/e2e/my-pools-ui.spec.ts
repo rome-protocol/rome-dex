@@ -1,16 +1,17 @@
 /**
  * my-pools-ui.spec.ts — the "Pools you created" section on /pools renders pools
  * from the local registry and reads their live reserves. Seeds localStorage with
- * a REAL created pool (HGRCDDbx…, made by harness/create-simple-pool.test.mjs) so
+ * a REAL created pool (HGRCDDbx…, made on-chain) so
  * the row + live-reserve read exercise the real path.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
+import { connectWallet } from "./helpers";
 
 // A real constant-product pool created on-chain by the harness (Solana lane).
 const REAL_POOL = {
   kind: "simple",
   pool: "HGRCDDbxWKuT4h1We4tLxULh6d1o7cSHkYXKq6dVMuLm",
-  program: "Fv2LgkewH9114T6Gg99ERq8TxMVj2MGPRC73dJ4AKb1A",
+  program: "6uGAEN6UJgJUcDoUNHtGQoGwcSRSx4nEBtsYtfkhyaey",
   mintA: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
   mintB: "So11111111111111111111111111111111111111112",
   symbolA: "USDC", symbolB: "SOL", decimalsA: 6, decimalsB: 6,
@@ -58,7 +59,7 @@ test.describe("Pools you created — /pools", () => {
   const CLMM_POOL = {
     kind: "clmm",
     pool: "CD9zVVXdC4NFj5Es7ZpZd6qeP5uvENmUSET3Mwrh9asb",
-    program: "cLMkE4X3PN4qwLBjUksHAnYbQiNMMedCPEdYwRbLVjV",
+    program: "cLMnFFfMWiY2112VJ57PjBmYRZkSBLxPnpd7DuzMS5i",
     mintA: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
     mintB: "So11111111111111111111111111111111111111112",
     symbolA: "tRDA", symbolB: "tRDB", decimalsA: 6, decimalsB: 6,
@@ -71,7 +72,7 @@ test.describe("Pools you created — /pools", () => {
       window.localStorage.setItem("rome-dex:my-pools", JSON.stringify([entry]));
     }, CLMM_POOL);
     await page.goto("/pools");
-    await page.getByTestId("wallet-pill-solana").click();
+    await connectWallet(page, "solana");
     await expect(page.getByTestId("my-pool-row")).toContainText("Concentrated");
     await page.getByTestId("my-pool-trade").click();
     await expect(page.getByTestId("my-pool-trade-row")).toBeVisible();
@@ -84,15 +85,15 @@ test.describe("Pools you created — /pools", () => {
       window.localStorage.setItem("rome-dex:my-pools", JSON.stringify([entry]));
     }, REAL_POOL);
     await page.goto("/pools");
-    await page.getByTestId("wallet-pill-solana").click();
+    await connectWallet(page, "solana");
     // The Simple row offers a "trade" toggle → inline swap form for THIS pool.
     await expect(page.getByTestId("my-pool-trade")).toBeVisible();
     await page.getByTestId("my-pool-trade").click();
     await expect(page.getByTestId("my-pool-trade-row")).toBeVisible();
     await expect(page.getByTestId("trade-amount")).toBeVisible();
-    await expect(page.getByTestId("trade-flip")).toContainText("USDC → SOL");
+    await expect(page.getByTestId("trade-flip")).toContainText("USDC to SOL");
     // Flip reverses the direction.
     await page.getByTestId("trade-flip").click();
-    await expect(page.getByTestId("trade-flip")).toContainText("SOL → USDC");
+    await expect(page.getByTestId("trade-flip")).toContainText("SOL to USDC");
   });
 });

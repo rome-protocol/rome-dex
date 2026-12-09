@@ -282,10 +282,9 @@ mod tests {
         assert_eq!(farm.last_update_ts, 100);
     }
 
-    // R-1: an uncapped rate drives `accrue` to permanent overflow — this is the
-    // wedge that MAX_REWARD_PER_SECOND exists to prevent at the instruction
-    // boundary. This test documents the brick and is expected to pass today
-    // (it is not part of the RED set).
+    // An uncapped rate drives `accrue` to permanent overflow: the wedge that
+    // MAX_REWARD_PER_SECOND exists to prevent at the instruction boundary. This test
+    // documents the brick.
     #[test]
     fn accrue_uncapped_rate_bricks_permanently() {
         let mut farm = Farm {
@@ -301,7 +300,7 @@ mod tests {
         assert_eq!(farm.accrue(30_000_000).unwrap_err(), FarmError::Overflow);
     }
 
-    // R-2: at the cap, `accrue` never overflows even over a multi-year window.
+    // At the cap, `accrue` never overflows even over a multi-year window.
     #[test]
     fn accrue_at_cap_never_overflows() {
         let mut farm = Farm {

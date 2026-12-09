@@ -10,8 +10,8 @@
  * "sample" chips on analytics/pools ARE legitimate (illustrative-data honesty
  * tags) and are explicitly allowed.
  */
-import { test, expect } from "@playwright/test";
-import { ROUTES, PAGE_TITLE, collectErrors } from "./helpers";
+import { test, expect } from "./fixtures";
+import { ROUTES, PAGE_TITLE, collectErrors, connectWallet } from "./helpers";
 
 test.describe("Per-route render smoke", () => {
   for (const route of ROUTES) {
@@ -24,7 +24,7 @@ test.describe("Per-route render smoke", () => {
       // Shared shell present on every route.
       await expect(page.getByRole("tablist")).toBeVisible();
       await expect(page.locator("footer.foot")).toBeVisible();
-      await expect(page).toHaveTitle(PAGE_TITLE);
+      await expect(page).toHaveTitle(new RegExp(`${PAGE_TITLE}$`)); // every page names itself: "Pools · Rome DEX" (shared-screens.spec.ts has the exact titles)
 
       // Let client hydrate + first data fetch settle so any runtime error surfaces.
       await page.waitForLoadState("networkidle");
@@ -99,7 +99,7 @@ test.describe("Per-route render smoke", () => {
   }
 });
 
-// ── Design coherence: no native-white form controls (live report 2026-07-11) ──
+// ── Design coherence: no native-white form controls (live report) ──
 // Several inputs/selects referenced CSS classes that were never defined (.in,
 // .chainsel) and rendered as raw browser controls — white boxes strapped onto a
 // dark surface. The design system now defines one control language; this guard
@@ -121,7 +121,9 @@ test.describe("Per-route form-control coherence", () => {
           const [r0, g0, b0] = [Number(m[1]), Number(m[2]), Number(m[3])];
           const alpha = m[4] === undefined ? 1 : Number(m[4]);
           if (alpha === 0) continue; // transparent — the container draws the box
-          if (r0 + g0 + b0 > 420) {
+          // The light theme (switch on) draws controls on paper, not dark: there a native control is the pure white one.
+          const light = document.documentElement.getAttribute("data-rome-theme") === "light";
+          if (light ? r0 + g0 + b0 === 765 : r0 + g0 + b0 > 420) {
             bad.push(`${el.tagName.toLowerCase()}[data-testid=${el.getAttribute("data-testid") ?? "?"}] bg=${bg} class=${el.className}`);
           }
         }
@@ -147,7 +149,7 @@ test("wallet-connected /clmm → price/deposit/track inputs are dark", async ({ 
     (window as unknown as Record<string, unknown>).solana = provider;
   });
   await page.goto("/clmm");
-  await page.getByTestId("wallet-pill-solana").click();
+  await connectWallet(page, "solana");
   await page.getByTestId("clmm-track-toggle").click(); // reveal the track inputs too
   const offenders = await page.evaluate(() => {
     const bad: string[] = [];
@@ -157,7 +159,9 @@ test("wallet-connected /clmm → price/deposit/track inputs are dark", async ({ 
       const m = getComputedStyle(el).backgroundColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
       if (!m) continue;
       if ((m[4] === undefined ? 1 : Number(m[4])) === 0) continue;
-      if (Number(m[1]) + Number(m[2]) + Number(m[3]) > 420) bad.push(`${el.getAttribute("data-testid")}`);
+      const sum = Number(m[1]) + Number(m[2]) + Number(m[3]);
+      const light = document.documentElement.getAttribute("data-rome-theme") === "light"; // light theme: paper controls are right, pure white is native
+      if (light ? sum === 765 : sum > 420) bad.push(`${el.getAttribute("data-testid")}`);
     }
     return bad;
   });

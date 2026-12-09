@@ -2,24 +2,27 @@
   "name": "rome-dex",
   "version": "0.1.0",
   "private": true,
+  "license": "SEE LICENSE IN ../LICENSE",
   "scripts": {
     "dev": "next dev -p 3200",
+    "dev:stub": "node scripts/dev-stub.mjs",
     "build": "next build",
     "start": "next start -p 3200",
     "lint": "next lint",
     "e2e": "playwright test --grep-invert @onchain"
   },
   "dependencies": {
-    "@rome-protocol/registry": "github:rome-protocol/rome-registry#v0.1.0",
-    "@rome-protocol/sdk": "github:rome-protocol/rome-sdk-ts#v0.1.0",
+    "@noble/curves": "1.9.7",
+    "@solana/compat": "^8.3.0",
+    "@solana/kit": "^8.3.0",
     "@solana/spl-token": "^0.4.14",
     "@solana/web3.js": "^1.98.4",
     "ethers": "^6.17.0",
     "js-yaml": "^4.1.0",
     "next": "15.5.23",
+    "pg": "^8.23.1",
     "react": "19.1.0",
-    "react-dom": "19.1.0",
-    "viem": "^2.55.2"
+    "react-dom": "19.1.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.61.1",

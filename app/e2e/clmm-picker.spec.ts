@@ -6,22 +6,23 @@
  * deduped), the pool card following the selection, a CLMM section on
  * /positions, and the "Track a position" recovery path (band → on-chain
  * verify). Position reads hit the LIVE chain — the deployer's real seed
- * position on the real SOL/USDC pool (addresses from committed artifacts:
- * harness/clmm-real.json) is the fixture, so
+ * position on the real SOL/USDC pool (addresses from the committed deployment records) is the fixture, so
  * what these specs prove is what production does.
  */
-import { test, expect, type Page } from "@playwright/test";
+import { type Page } from "@playwright/test";
+import { test, expect } from "./fixtures";
+import { connectWallet } from "./helpers";
 import fs from "node:fs";
 import path from "node:path";
 import { tickToPrice } from "../lib/clmm-quote";
 
-const REAL = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "harness", "clmm-real.json"), "utf8"));
+const REAL = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "scripts", "stub-data", "clmm-real.json"), "utf8"));
 // The recovery form takes PRICES (never ticks — experience-not-engineering);
 // spacing-aligned ticks round-trip exactly through the app's own conversion.
 const priceOf = (tick: number) => String(tickToPrice(tick, REAL.decimals0, REAL.decimals1));
 const DEPLOYER_SOL = JSON.parse(
-  fs.readFileSync(path.join(__dirname, "..", "..", "deploy", "deployments.json"), "utf8"),
-).solana.devnet.upgradeAuthority as string;
+  fs.readFileSync(path.join(__dirname, "..", "scripts", "stub-data", "deployer.json"), "utf8"),
+).upgradeAuthority as string;
 
 async function connectSolanaAs(page: Page, pk: string) {
   await page.addInitScript((pubkey) => {
@@ -45,8 +46,9 @@ test.describe("CLMM pool picker", () => {
     const picker = page.getByTestId("clmm-pool-picker");
     await expect(picker).toBeVisible();
     // Options render once the chain config loads — wait for them, don't race it.
-    await expect(picker.locator("option").first()).toContainText(/SOL/, { timeout: 15_000 });
-    const labels = await picker.locator("option").allTextContents();
+    await expect(picker).toContainText(/SOL/, { timeout: 15_000 });
+    await picker.click();
+    const labels = await page.locator('[data-testid^="clmm-pool-option-"]').allTextContents();
     expect(labels.length).toBeGreaterThanOrEqual(2);
     expect(labels[0]).toMatch(/SOL\s*\/\s*USDC/);
     expect(labels.some((l) => /tRDA\s*\/\s*tRDB/.test(l))).toBe(true);
@@ -58,7 +60,8 @@ test.describe("CLMM pool picker", () => {
     const picker = page.getByTestId("clmm-pool-picker");
     await expect(picker).toBeVisible();
     // Select the proof pool by its pool address value.
-    await picker.selectOption("CD9zVVXdC4NFj5Es7ZpZd6qeP5uvENmUSET3Mwrh9asb");
+    await picker.click();
+    await page.getByTestId("clmm-pool-option-5wKNzUs7wGoEaRbQyaCoh1Bf1rfCYymbYK2rYMcEUuPr").click();
     await expect(page.getByTestId("clmm-pool-card")).toContainText("tRDA / tRDB");
     // The live price for the selected pool loads too (proof pool trades ~1).
     await expect(page.getByTestId("clmm-price")).not.toHaveText("—", { timeout: 20_000 });
@@ -77,8 +80,8 @@ test.describe("CLMM pool picker", () => {
     await page.goto("/clmm");
     const picker = page.getByTestId("clmm-pool-picker");
     await expect(picker).toBeVisible();
-    const values = await picker.locator("option").evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
-    expect(values.filter((v) => v === REAL.pool)).toHaveLength(1);
+    await picker.click();
+    await expect(page.getByTestId(`clmm-pool-option-${REAL.pool}`)).toHaveCount(1);
   });
 });
 
@@ -89,7 +92,7 @@ test.describe("CLMM positions — durable + recoverable", () => {
       localStorage.setItem(`clmm-positions:${owner}:${pool}`, JSON.stringify([{ lower, upper }]));
     }, { owner: DEPLOYER_SOL, pool: REAL.pool, lower: REAL.positionLower, upper: REAL.positionUpper });
     await page.goto("/positions");
-    await page.getByTestId("wallet-pill-solana").click();
+    await connectWallet(page, "solana");
     const section = page.getByTestId("clmm-positions-section");
     await expect(section).toBeVisible({ timeout: 20_000 });
     await expect(section).toContainText(/SOL\s*\/\s*USDC/, { timeout: 20_000 });
@@ -98,7 +101,7 @@ test.describe("CLMM positions — durable + recoverable", () => {
   test("Track a position: entering the band of a REAL on-chain position recovers it", async ({ page }) => {
     await connectSolanaAs(page, DEPLOYER_SOL);
     await page.goto("/clmm");
-    await page.getByTestId("wallet-pill-solana").click();
+    await connectWallet(page, "solana");
     await expect(page.getByTestId("clmm-price")).not.toHaveText("—", { timeout: 20_000 });
     // No tracked bands → the deployer's live position is invisible until recovered.
     await page.getByTestId("clmm-track-toggle").click();
@@ -112,7 +115,7 @@ test.describe("CLMM positions — durable + recoverable", () => {
   test("Track a position: a band with no on-chain position is refused honestly", async ({ page }) => {
     await connectSolanaAs(page, DEPLOYER_SOL);
     await page.goto("/clmm");
-    await page.getByTestId("wallet-pill-solana").click();
+    await connectWallet(page, "solana");
     await expect(page.getByTestId("clmm-price")).not.toHaveText("—", { timeout: 20_000 });
     await page.getByTestId("clmm-track-toggle").click();
     await page.getByTestId("clmm-track-lower").fill(priceOf(REAL.positionLower - 128));

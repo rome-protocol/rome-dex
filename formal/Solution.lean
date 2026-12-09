@@ -1,0 +1,2 @@
+-- The proofs `lake comparator` judges against Challenge.lean (formal/comparator.json). It is built only inside the comparator's sandbox.
+import RomeDexFees.Proofs

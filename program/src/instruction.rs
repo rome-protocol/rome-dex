@@ -1,134 +1,117 @@
-//! Instruction types
+//! Instruction data, wire format and builders.
 
 #![allow(clippy::too_many_arguments)]
 
-#[cfg(feature = "fuzz")]
-use arbitrary::Arbitrary;
 use {
     crate::{
         curve::{base::SwapCurve, fees::Fees},
         error::SwapError,
     },
-    solana_program::{
-        instruction::{AccountMeta, Instruction},
-        program_error::ProgramError,
-        program_pack::Pack,
-        pubkey::Pubkey,
-    },
-    std::{convert::TryInto, mem::size_of},
+    solana_program::{program_error::ProgramError, program_pack::Pack, pubkey::Pubkey},
+    std::convert::TryInto,
 };
 
-/// CreatePool instruction data — create a NEW pool over two existing tokens in
-/// ONE call, with NO ephemeral signers (the program creates the pool state PDA +
-/// the LP mint PDA via `invoke_signed`, and the vaults/fee/destination are the
-/// deterministic ATAs the caller pre-creates). This is what lets the EVM lane
-/// create a pool via the CPI precompile. See docs/WS2_CREATEPOOL_DESIGN.md.
+#[cfg(any(test, not(feature = "production")))]
+use {
+    solana_program::instruction::{AccountMeta, Instruction},
+    std::mem::size_of,
+};
+
+/// `CreatePool` data. No bumps are carried: PDAs are derived canonically in-program.
 #[repr(C)]
-#[derive(Debug, PartialEq)]
+#[cfg_attr(any(test, not(feature = "production")), derive(Debug, PartialEq))]
 pub struct CreatePool {
-    /// all swap fees (same struct as Initialize)
+    /// All swap fees.
     pub fees: Fees,
-    /// swap curve (ConstantProduct)
+    /// Swap curve (ConstantProduct).
     pub swap_curve: SwapCurve,
-    /// fee tier in basis points — part of the pool PDA seed so (pair, fee)
-    /// de-duplicates the pool space.
+    /// Fee tier in basis points; part of the pool PDA seed.
     pub fee_bps: u16,
-    /// bump for the pool state PDA `[b"cp_pool", mint_a, mint_b, fee_bps_le]`.
-    pub pool_bump: u8,
-    /// bump for the LP mint PDA `[b"cp_lp", pool]`.
-    pub lp_bump: u8,
+    /// Token A moved from the creator into vault A (must be > 0).
+    pub seed_a: u64,
+    /// Token B moved from the creator into vault B (must be > 0).
+    pub seed_b: u64,
+    /// Most the payer accepts as the creation fee; `u64::MAX` = no bound (the 116-byte form).
+    pub max_create_fee_lamports: u64,
 }
 
-/// Swap instruction data
-#[cfg_attr(feature = "fuzz", derive(Arbitrary))]
+/// Swap data.
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Swap {
-    /// SOURCE amount to transfer, output to DESTINATION is based on the
-    /// exchange rate
+    /// SOURCE amount in.
     pub amount_in: u64,
-    /// Minimum amount of DESTINATION token to output, prevents excessive
-    /// slippage
+    /// Minimum DESTINATION amount out.
     pub minimum_amount_out: u64,
 }
 
-/// SwapExactOut instruction data
-#[cfg_attr(feature = "fuzz", derive(Arbitrary))]
+/// SwapExactOut data.
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SwapExactOut {
-    /// Exact amount of DESTINATION token the swapper wants to receive
+    /// Exact DESTINATION amount to receive.
     pub amount_out: u64,
-    /// Maximum amount of SOURCE token the swapper is willing to pay, prevents
-    /// excessive slippage
+    /// Maximum SOURCE amount in.
     pub maximum_amount_in: u64,
 }
 
-/// DepositAllTokenTypes instruction data
-#[cfg_attr(feature = "fuzz", derive(Arbitrary))]
+/// DepositAllTokenTypes data.
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DepositAllTokenTypes {
-    /// Pool token amount to transfer. token_a and token_b amount are set by
-    /// the current exchange rate and size of the pool
+    /// Pool tokens to mint at the pool ratio.
     pub pool_token_amount: u64,
-    /// Maximum token A amount to deposit, prevents excessive slippage
+    /// Maximum token A to deposit.
     pub maximum_token_a_amount: u64,
-    /// Maximum token B amount to deposit, prevents excessive slippage
+    /// Maximum token B to deposit.
     pub maximum_token_b_amount: u64,
 }
 
-/// WithdrawAllTokenTypes instruction data
-#[cfg_attr(feature = "fuzz", derive(Arbitrary))]
+/// WithdrawAllTokenTypes data.
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct WithdrawAllTokenTypes {
-    /// Amount of pool tokens to burn. User receives an output of token a
-    /// and b based on the percentage of the pool tokens that are returned.
+    /// Pool tokens to burn at the pool ratio.
     pub pool_token_amount: u64,
-    /// Minimum amount of token A to receive, prevents excessive slippage
+    /// Minimum token A out.
     pub minimum_token_a_amount: u64,
-    /// Minimum amount of token B to receive, prevents excessive slippage
+    /// Minimum token B out.
     pub minimum_token_b_amount: u64,
 }
 
-/// Deposit one token type, exact amount in instruction data
-#[cfg_attr(feature = "fuzz", derive(Arbitrary))]
+/// DepositSingleTokenTypeExactAmountIn data.
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DepositSingleTokenTypeExactAmountIn {
-    /// Token amount to deposit
+    /// Token amount to deposit.
     pub source_token_amount: u64,
-    /// Pool token amount to receive in exchange. The amount is set by
-    /// the current exchange rate and size of the pool
+    /// Minimum pool tokens to receive.
     pub minimum_pool_token_amount: u64,
 }
 
-/// WithdrawSingleTokenTypeExactAmountOut instruction data
-#[cfg_attr(feature = "fuzz", derive(Arbitrary))]
+/// WithdrawSingleTokenTypeExactAmountOut data.
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct WithdrawSingleTokenTypeExactAmountOut {
-    /// Amount of token A or B to receive
+    /// Token A or B amount to receive.
     pub destination_token_amount: u64,
-    /// Maximum amount of pool tokens to burn. User receives an output of token
-    /// A or B based on the percentage of the pool tokens that are returned.
+    /// Maximum pool tokens to burn.
     pub maximum_pool_token_amount: u64,
 }
 
-/// `InitializeConfig` instruction data (tag 8) — see the design plan.
+/// `InitializeConfig` data (tag 8).
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct InitializeConfig {
-    /// Initial protocol admin.
+    /// Initial admin.
     pub admin: Pubkey,
-    /// Initial protocol treasury (CollectProtocolFees destination owner).
+    /// Initial treasury.
     pub treasury: Pubkey,
     /// Initial `pool_creation_mode` (0 = admin-only, 1 = permissionless).
     pub mode: u8,
 }
 
-/// `SetTreasury` instruction data (tag 9).
+/// `SetTreasury` data (tag 9).
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetTreasury {
@@ -136,16 +119,15 @@ pub struct SetTreasury {
     pub treasury: Pubkey,
 }
 
-/// `TransferAdmin` instruction data (tag 10) — step 1 of the two-step
-/// admin transfer; writes `pending_admin` only.
+/// `TransferAdmin` data (tag 10): step 1 of 2.
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransferAdmin {
-    /// Proposed new admin. `Pubkey::default()` cancels a pending transfer.
+    /// Proposed admin; the default pubkey cancels.
     pub pending_admin: Pubkey,
 }
 
-/// `SetPoolCreation` instruction data (tag 13).
+/// `SetPoolCreation` data (tag 13).
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetPoolCreation {
@@ -153,212 +135,184 @@ pub struct SetPoolCreation {
     pub mode: u8,
 }
 
-/// Instructions supported by the token swap program.
+/// `SetCreateFee` data (tag 14).
 #[repr(C)]
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetCreateFee {
+    /// New pool creation fee in lamports; 0 turns the fee off.
+    pub create_fee_lamports: u64,
+}
+
+/// Instructions supported by the program.
+#[repr(C)]
+#[cfg_attr(any(test, not(feature = "production")), derive(Debug, PartialEq))]
 pub enum SwapInstruction {
-    ///   RESERVED — tag 0 (Initialize) was permanently retired in favor of
-    ///   the single creation path, `CreatePool` (tag 7). Never reassign this
-    ///   tag. Dispatching it returns the named error `InstructionRetired`.
+    ///   Reserved: tag 0 is retired for good; never reassign it. Dispatch returns
+    ///   `InstructionRetired`.
     Initialize,
 
-    ///   Swap the tokens in the pool. No fee account, no host fee — the
-    ///   owner's slice of the trade fee accrues to a counter in swap state
-    ///   (SwapV2 `protocol_fees_a`/`protocol_fees_b`), which this
-    ///   instruction WRITES.
+    ///   Swaps tokens; accrues the owner's fee cut to the `protocol_fees_*` counter (so Token-swap
+    ///   is writable).
     ///
     ///   0. `[writable]` Token-swap
     ///   1. `[]` swap authority
     ///   2. `[]` user transfer authority
-    ///   3. `[writable]` token_(A|B) SOURCE Account, amount is transferable by
-    ///      user transfer authority,
-    ///   4. `[writable]` token_(A|B) Base Account to swap INTO.  Must be the
-    ///      SOURCE token.
-    ///   5. `[writable]` token_(A|B) Base Account to swap FROM.  Must be the
-    ///      DESTINATION token.
-    ///   6. `[writable]` token_(A|B) DESTINATION Account assigned to USER as
-    ///      the owner.
+    ///   3. `[writable]` SOURCE account
+    ///   4. `[writable]` pool vault of the SOURCE token
+    ///   5. `[writable]` pool vault of the DESTINATION token
+    ///   6. `[writable]` DESTINATION account
     ///   7. `[writable]` Pool token mint
-    ///   8. `[]` Token (A|B) SOURCE mint
-    ///   9. `[]` Token (A|B) DESTINATION mint
-    ///   10. `[]` Token (A|B) SOURCE program id
-    ///   11. `[]` Token (A|B) DESTINATION program id
-    ///   12. `[]` Pool Token program id
+    ///   8. `[]` SOURCE mint  9. `[]` DESTINATION mint
+    ///   10. `[]` SOURCE token program  11. `[]` DESTINATION token program
+    ///   12. `[]` Pool token program
     Swap(Swap),
 
-    ///   Deposit both types of tokens into the pool.  The output is a "pool"
-    ///   token representing ownership in the pool. Inputs are converted to
-    ///   the current ratio.
+    ///   Deposits both tokens at the current ratio for pool tokens.
     ///
     ///   0. `[]` Token-swap
     ///   1. `[]` swap authority
     ///   2. `[]` user transfer authority
-    ///   3. `[writable]` token_a user transfer authority can transfer amount,
-    ///   4. `[writable]` token_b user transfer authority can transfer amount,
-    ///   5. `[writable]` token_a Base Account to deposit into.
-    ///   6. `[writable]` token_b Base Account to deposit into.
-    ///   7. `[writable]` Pool MINT account, swap authority is the owner.
-    ///   8. `[writable]` Pool Account to deposit the generated tokens, user is
-    ///      the owner.
-    ///   9. `[]` Token A mint
-    ///   10. `[]` Token B mint
-    ///   11. `[]` Token A program id
-    ///   12. `[]` Token B program id
-    ///   13. `[]` Pool Token program id
+    ///   3. `[writable]` user token_a  4. `[writable]` user token_b
+    ///   5. `[writable]` pool token_a vault  6. `[writable]` pool token_b vault
+    ///   7. `[writable]` Pool mint
+    ///   8. `[writable]` user pool token account
+    ///   9. `[]` Token A mint  10. `[]` Token B mint
+    ///   11. `[]` Token A program  12. `[]` Token B program
+    ///   13. `[]` Pool token program
     DepositAllTokenTypes(DepositAllTokenTypes),
 
-    ///   Withdraw both types of tokens from the pool at the current ratio,
-    ///   given pool tokens. The pool tokens are burned in exchange for an
-    ///   equivalent amount of token A and B.
+    ///   Burns pool tokens for token A and B at the current ratio.
     ///
     ///   0. `[]` Token-swap
     ///   1. `[]` swap authority
     ///   2. `[]` user transfer authority
-    ///   3. `[writable]` Pool mint account, swap authority is the owner
-    ///   4. `[writable]` SOURCE Pool account, amount is transferable by user
-    ///      transfer authority.
-    ///   5. `[writable]` token_a Swap Account to withdraw FROM.
-    ///   6. `[writable]` token_b Swap Account to withdraw FROM.
-    ///   7. `[writable]` token_a user Account to credit.
-    ///   8. `[writable]` token_b user Account to credit.
-    ///   9. `[]` Token A mint
-    ///   10. `[]` Token B mint
-    ///   11. `[]` Pool Token program id
-    ///   12. `[]` Token A program id
-    ///   13. `[]` Token B program id
+    ///   3. `[writable]` Pool mint
+    ///   4. `[writable]` user pool token account
+    ///   5. `[writable]` pool token_a vault  6. `[writable]` pool token_b vault
+    ///   7. `[writable]` user token_a  8. `[writable]` user token_b
+    ///   9. `[]` Token A mint  10. `[]` Token B mint
+    ///   11. `[]` Pool token program
+    ///   12. `[]` Token A program  13. `[]` Token B program
     WithdrawAllTokenTypes(WithdrawAllTokenTypes),
 
-    ///   Deposit one type of tokens into the pool. The output is a "pool"
-    ///   token representing ownership into the pool. Input token is
-    ///   converted as if a swap and deposit all token types were performed.
+    ///   Deposits one token (priced as a swap plus a deposit) for pool tokens.
     ///
-    ///   0. `[]` Token-swap
+    ///   0. `[writable]` Token-swap
     ///   1. `[]` swap authority
     ///   2. `[]` user transfer authority
-    ///   3. `[writable]` token_(A|B) SOURCE Account, amount is transferable by
-    ///      user transfer authority,
-    ///   4. `[writable]` token_a Swap Account, may deposit INTO.
-    ///   5. `[writable]` token_b Swap Account, may deposit INTO.
-    ///   6. `[writable]` Pool MINT account, swap authority is the owner.
-    ///   7. `[writable]` Pool Account to deposit the generated tokens, user is
-    ///      the owner.
-    ///   8. `[]` Token (A|B) SOURCE mint
-    ///   9. `[]` Token (A|B) SOURCE program id
-    ///   10. `[]` Pool Token program id
+    ///   3. `[writable]` user SOURCE account
+    ///   4. `[writable]` pool token_a vault  5. `[writable]` pool token_b vault
+    ///   6. `[writable]` Pool mint
+    ///   7. `[writable]` user pool token account
+    ///   8. `[]` SOURCE mint  9. `[]` SOURCE token program
+    ///   10. `[]` Pool token program
     DepositSingleTokenTypeExactAmountIn(DepositSingleTokenTypeExactAmountIn),
 
-    ///   Withdraw one token type from the pool at the current ratio given the
-    ///   exact amount out expected.
+    ///   Burns pool tokens for an exact amount of one token.
     ///
-    ///   0. `[]` Token-swap
+    ///   0. `[writable]` Token-swap
     ///   1. `[]` swap authority
     ///   2. `[]` user transfer authority
-    ///   3. `[writable]` Pool mint account, swap authority is the owner
-    ///   4. `[writable]` SOURCE Pool account, amount is transferable by user
-    ///      transfer authority.
-    ///   5. `[writable]` token_a Swap Account to potentially withdraw from.
-    ///   6. `[writable]` token_b Swap Account to potentially withdraw from.
-    ///   7. `[writable]` token_(A|B) User Account to credit
-    ///   8. `[]` Token (A|B) DESTINATION mint
-    ///   9. `[]` Pool Token program id
-    ///   10. `[]` Token (A|B) DESTINATION program id
+    ///   3. `[writable]` Pool mint
+    ///   4. `[writable]` user pool token account
+    ///   5. `[writable]` pool token_a vault  6. `[writable]` pool token_b vault
+    ///   7. `[writable]` user DESTINATION account
+    ///   8. `[]` DESTINATION mint
+    ///   9. `[]` Pool token program  10. `[]` DESTINATION token program
     WithdrawSingleTokenTypeExactAmountOut(WithdrawSingleTokenTypeExactAmountOut),
 
-    ///   Swap for an exact amount of destination token, paying up to a maximum
-    ///   of source token. Same account layout as `Swap` — the program computes
-    ///   the required input from the curve, delivers exactly `amount_out`, and
-    ///   reverts if the required input exceeds `maximum_amount_in`.
+    ///   Swaps for an exact `amount_out`, paying at most `maximum_amount_in`. Same accounts as
+    ///   `Swap`.
     SwapExactOut(SwapExactOut),
 
-    ///   Create a NEW constant-product pool over two existing tokens, with no
-    ///   ephemeral signers (the program creates the pool state + LP mint PDAs).
-    ///   The single creation path (tag 0 `Initialize` is retired).
+    ///   Creates and seeds a constant-product pool; the only creation path. Every check runs
+    ///   before the first CPI and the seeds move before pool init, so it creates a funded pool or
+    ///   moves nothing.
     ///
-    ///   0. `[signer, writable]` Creator / payer (a Solana wallet, or an EVM
-    ///      user's external_auth PDA auto-signed by the CPI precompile).
-    ///   1. `[writable]` Pool state PDA `[b"cp_pool", mint_a, mint_b, fee_bps_le]`.
-    ///   2. `[]` Pool authority PDA `[pool]`.
-    ///   3. `[]` Token A mint.  4. `[]` Token B mint.
-    ///   5. `[writable]` Vault A — authority's ATA for mint A (pre-created + funded).
-    ///   6. `[writable]` Vault B — authority's ATA for mint B (pre-created + funded).
-    ///   7. `[writable]` LP mint PDA `[b"cp_lp", pool]` (created here).
-    ///   8. `[writable]` Destination LP account PDA `[b"cp_dest", pool]` (created
-    ///      here; owner = creator, so the creator holds the initial LP). No fee
-    ///      LP account exists — protocol fees are counters in SwapV2 state.
-    ///   9. `[]` Token program.  10. `[]` System program.
-    ///   11. `[]` Protocol config PDA `[b"config"]` (readonly;
-    ///       gate runs right after the payer signer check). Absent/uninitialized
-    ///       config fails closed (`PoolCreationNotConfigured`); mode 0 requires
-    ///       payer == config.admin (`PoolCreationRestricted`).
+    ///   0. `[signer, writable]` Creator: payer and seed authority (a Solana wallet, or an EVM
+    ///      user's external_auth PDA signed by the CPI precompile)
+    ///   1. `[writable]` Pool PDA `[b"cp_pool", mint_a, mint_b, fee_bps_le]`
+    ///   2. `[]` Pool authority PDA `[pool]`
+    ///   3. `[]` Token A mint  4. `[]` Token B mint (must differ from A)
+    ///   5. `[writable]` Vault A: authority's pre-created (normally empty) token account for mint A
+    ///      (mint MUST equal 3)
+    ///   6. `[writable]` Vault B: same for mint B (mint MUST equal 4)
+    ///   7. `[writable]` LP mint PDA `[b"cp_lp", pool]` (created here)
+    ///   8. `[writable]` Destination LP PDA `[b"cp_dest", pool]` (created here, creator-owned)
+    ///   9. `[]` Pool (LP) token program  10. `[]` System program
+    ///   11. `[writable]` Config PDA `[b"config"]` (the creation fee is paid into it): absent fails closed
+    ///       (`PoolCreationNotConfigured`); mode 0 requires payer == config.admin (`PoolCreationRestricted`)
+    ///   12. `[writable]` Creator's source account for mint A (mint MUST equal 3)
+    ///   13. `[writable]` Creator's source account for mint B
+    ///   14. `[]` Token program owning mint A (`spl-token` or Token-2022)
+    ///   15. `[]` Token program owning mint B
     CreatePool(CreatePool),
 
-    ///   One-shot, upgrade-authority-gated: creates `[b"config"]` and sets its
-    ///   initial admin/treasury/mode. See the design plan.
+    ///   One-shot, upgrade-authority-gated: creates `[b"config"]` with the initial
+    ///   admin/treasury/mode.
     ///
-    ///   0. `[signer, writable]` Payer.
-    ///   1. `[signer]` Upgrade authority (must match the authority parsed
-    ///      from account 3).
-    ///   2. `[writable]` Config PDA `[b"config"]` (created here).
-    ///   3. `[]` This program's ProgramData account (the loader-derived
-    ///      address; verified, never trusted).
-    ///   4. `[]` System program.
+    ///   0. `[signer, writable]` Payer
+    ///   1. `[signer]` Upgrade authority (must match the one in account 3)
+    ///   2. `[writable]` Config PDA `[b"config"]` (created here)
+    ///   3. `[]` This program's ProgramData account (verified, never trusted)
+    ///   4. `[]` System program
     InitializeConfig(InitializeConfig),
 
-    ///   Admin-signed: retargets the treasury `CollectProtocolFees` pays into.
-    ///   Read live by collect — no caching.
+    ///   Admin only: sets the treasury (read live by `CollectProtocolFees`).
     ///
-    ///   0. `[writable]` Config PDA.  1. `[signer]` Admin.
+    ///   0. `[writable]` Config PDA  1. `[signer]` Admin
     SetTreasury(SetTreasury),
 
-    ///   Admin-signed: step 1 of 2. Writes `pending_admin` only — `admin`
-    ///   itself is unchanged until `AcceptAdmin` runs (two-step).
+    ///   Admin only, step 1 of 2: sets `pending_admin`.
     ///
-    ///   0. `[writable]` Config PDA.  1. `[signer]` Current admin.
+    ///   0. `[writable]` Config PDA  1. `[signer]` Current admin
     TransferAdmin(TransferAdmin),
 
-    ///   Pending-admin-signed: step 2 of 2. Promotes `pending_admin` to
-    ///   `admin` and clears `pending_admin` back to default.
+    ///   Pending admin only, step 2 of 2: promotes `pending_admin`.
     ///
-    ///   0. `[writable]` Config PDA.  1. `[signer]` Pending admin.
+    ///   0. `[writable]` Config PDA  1. `[signer]` Pending admin
     AcceptAdmin,
 
-    ///   PERMISSIONLESS. Zero instruction data — the amount moved is read
-    ///   from state (the accrued counters), never from caller input; the
-    ///   destination owner is read from `config.treasury`, never from caller
-    ///   input (the design plan). Moves exactly the counters
-    ///   vault → treasury-owned destination, then zeroes both counters.
+    ///   Permissionless, no instruction data: amount and destination owner come from state,
+    ///   never the caller. Moves the counters from the vaults to treasury-owned destinations, then
+    ///   zeroes them. Account 10 is appended so a mixed-vault pool (e.g. one side Token-2022) gets
+    ///   a token program per side while indices 0-9 stay stable.
     ///
-    ///   Mixed-vault pools (vault A and vault B under DIFFERENT token
-    ///   programs, e.g. one side Token-2022) need a token program PER
-    ///   SIDE — a single shared program can serve only one side's vault,
-    ///   permanently stranding the other's counter. Account 10 is
-    ///   APPENDED at the end (not inserted) so indices 0-9 are unchanged.
-    ///
-    ///   0. `[writable]` Pool.  1. `[]` Pool authority.
-    ///   2. `[writable]` Vault A.  3. `[writable]` Vault B.
-    ///   4. `[writable]` Destination A (owner must == config.treasury).
-    ///   5. `[writable]` Destination B (owner must == config.treasury).
-    ///   6. `[]` Mint A.  7. `[]` Mint B.
-    ///   8. `[]` Config PDA.  9. `[]` Token program A (must own Vault A).
-    ///   10. `[]` Token program B (must own Vault B).
+    ///   0. `[writable]` Pool  1. `[]` Pool authority
+    ///   2. `[writable]` Vault A  3. `[writable]` Vault B
+    ///   4. `[writable]` Destination A  5. `[writable]` Destination B
+    ///      (owners MUST equal config.treasury)
+    ///   6. `[]` Mint A  7. `[]` Mint B
+    ///   8. `[]` Config PDA
+    ///   9. `[]` Token program A (owns Vault A)  10. `[]` Token program B (owns Vault B)
     CollectProtocolFees,
 
-    ///   Admin-signed: flips `pool_creation_mode` (0 or 1 only).
+    ///   Admin only: sets `pool_creation_mode` (0 or 1).
     ///
-    ///   0. `[writable]` Config PDA.  1. `[signer]` Admin.
+    ///   0. `[writable]` Config PDA  1. `[signer]` Admin
     SetPoolCreation(SetPoolCreation),
+
+    ///   Admin only: sets the pool creation fee that `CreatePool` moves from the payer to the config
+    ///   PDA (0 = off; the admin as payer is always exempt). Grows a 98-byte config to 106 bytes
+    ///   first, the admin paying the rent difference.
+    ///
+    ///   0. `[writable]` Config PDA  1. `[signer, writable]` Admin  2. `[]` System program
+    SetCreateFee(SetCreateFee),
+
+    ///   Permissionless, no instruction data: moves the config's lamports above its rent-exempt
+    ///   floor to `config.treasury`. The destination is checked against state, never trusted.
+    ///
+    ///   0. `[writable]` Config PDA  1. `[writable]` Treasury (must equal config.treasury)
+    CollectCreateFees,
 }
 
 impl SwapInstruction {
-    /// Unpacks a byte buffer into a
-    /// [SwapInstruction](enum.SwapInstruction.html).
+    /// Unpacks a byte buffer into a `SwapInstruction`.
     pub fn unpack(input: &[u8]) -> Result<Self, ProgramError> {
         let (&tag, rest) = input.split_first().ok_or(SwapError::InvalidInstruction)?;
         Ok(match tag {
-            // Tag 0 is a reserved unit variant — ANY trailing bytes are
-            // ignored, so an old-format tag-0 payload still unpacks (into
-            // `Self::Initialize`) and gets the NAMED error downstream
-            // (`InstructionRetired`) rather than a generic InvalidInstruction.
+            // Tag 0 ignores trailing bytes so an old tag-0 payload gets the named
+            // `InstructionRetired` error.
             0 => {
                 let _ = rest;
                 Self::Initialize
@@ -416,16 +370,28 @@ impl SwapInstruction {
                 })
             }
             7 => {
-                // [fee_bps u16][pool_bump u8][lp_bump u8][fees(Fees::LEN)][swap_curve(rest)]
-                // — fixed scalars first so SwapCurve can consume the remainder (tag 0).
+                // Layout: [fee_bps u16][seed_a u64][seed_b u64][fees][swap_curve][max_fee u64?].
                 let (fee_bps, rest) = Self::unpack_u16(rest)?;
-                let (&pool_bump, rest) = rest.split_first().ok_or(SwapError::InvalidInstruction)?;
-                let (&lp_bump, rest) = rest.split_first().ok_or(SwapError::InvalidInstruction)?;
+                let (seed_a, rest) = Self::unpack_u64(rest)?;
+                let (seed_b, rest) = Self::unpack_u64(rest)?;
                 if rest.len() >= Fees::LEN {
                     let (fees, rest) = rest.split_at(Fees::LEN);
                     let fees = Fees::unpack_unchecked(fees)?;
-                    let swap_curve = SwapCurve::unpack_unchecked(rest)?;
-                    Self::CreatePool(CreatePool { fees, swap_curve, fee_bps, pool_bump, lp_bump })
+                    let (curve, max_create_fee_lamports) = if rest.len() == SwapCurve::LEN + 8 {
+                        let (curve, max) = rest.split_at(SwapCurve::LEN);
+                        (curve, Self::unpack_u64(max)?.0)
+                    } else {
+                        (rest, u64::MAX)
+                    };
+                    let swap_curve = SwapCurve::unpack_unchecked(curve)?;
+                    Self::CreatePool(CreatePool {
+                        fees,
+                        swap_curve,
+                        fee_bps,
+                        seed_a,
+                        seed_b,
+                        max_create_fee_lamports,
+                    })
                 } else {
                     return Err(SwapError::InvalidInstruction.into());
                 }
@@ -455,6 +421,14 @@ impl SwapInstruction {
             13 => {
                 let (&mode, _rest) = rest.split_first().ok_or(SwapError::InvalidInstruction)?;
                 Self::SetPoolCreation(SetPoolCreation { mode })
+            }
+            14 => {
+                let (create_fee_lamports, _rest) = Self::unpack_u64(rest)?;
+                Self::SetCreateFee(SetCreateFee { create_fee_lamports })
+            }
+            15 => {
+                let _ = rest;
+                Self::CollectCreateFees
             }
             _ => return Err(SwapError::InvalidInstruction.into()),
         })
@@ -494,7 +468,8 @@ impl SwapInstruction {
         }
     }
 
-    /// Packs a [SwapInstruction](enum.SwapInstruction.html) into a byte buffer.
+    /// Packs a `SwapInstruction` into a byte buffer.
+    #[cfg(any(test, not(feature = "production")))]
     pub fn pack(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(size_of::<Self>());
         match self {
@@ -559,19 +534,23 @@ impl SwapInstruction {
                 fees,
                 swap_curve,
                 fee_bps,
-                pool_bump,
-                lp_bump,
+                seed_a,
+                seed_b,
+                max_create_fee_lamports,
             }) => {
                 buf.push(7);
                 buf.extend_from_slice(&fee_bps.to_le_bytes());
-                buf.push(*pool_bump);
-                buf.push(*lp_bump);
+                buf.extend_from_slice(&seed_a.to_le_bytes());
+                buf.extend_from_slice(&seed_b.to_le_bytes());
                 let mut fees_slice = [0u8; Fees::LEN];
                 Pack::pack_into_slice(fees, &mut fees_slice[..]);
                 buf.extend_from_slice(&fees_slice);
                 let mut swap_curve_slice = [0u8; SwapCurve::LEN];
                 Pack::pack_into_slice(swap_curve, &mut swap_curve_slice[..]);
                 buf.extend_from_slice(&swap_curve_slice);
+                if *max_create_fee_lamports != u64::MAX {
+                    buf.extend_from_slice(&max_create_fee_lamports.to_le_bytes());
+                }
             }
             Self::InitializeConfig(InitializeConfig { admin, treasury, mode }) => {
                 buf.push(8);
@@ -597,182 +576,20 @@ impl SwapInstruction {
                 buf.push(13);
                 buf.push(*mode);
             }
+            Self::SetCreateFee(SetCreateFee { create_fee_lamports }) => {
+                buf.push(14);
+                buf.extend_from_slice(&create_fee_lamports.to_le_bytes());
+            }
+            Self::CollectCreateFees => {
+                buf.push(15);
+            }
         }
         buf
     }
 }
 
-/// Creates a 'deposit_all_token_types' instruction.
-pub fn deposit_all_token_types(
-    program_id: &Pubkey,
-    token_a_program_id: &Pubkey,
-    token_b_program_id: &Pubkey,
-    pool_token_program_id: &Pubkey,
-    swap_pubkey: &Pubkey,
-    authority_pubkey: &Pubkey,
-    user_transfer_authority_pubkey: &Pubkey,
-    deposit_token_a_pubkey: &Pubkey,
-    deposit_token_b_pubkey: &Pubkey,
-    swap_token_a_pubkey: &Pubkey,
-    swap_token_b_pubkey: &Pubkey,
-    pool_mint_pubkey: &Pubkey,
-    destination_pubkey: &Pubkey,
-    token_a_mint_pubkey: &Pubkey,
-    token_b_mint_pubkey: &Pubkey,
-    instruction: DepositAllTokenTypes,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::DepositAllTokenTypes(instruction).pack();
-
-    let accounts = vec![
-        AccountMeta::new_readonly(*swap_pubkey, false),
-        AccountMeta::new_readonly(*authority_pubkey, false),
-        AccountMeta::new_readonly(*user_transfer_authority_pubkey, true),
-        AccountMeta::new(*deposit_token_a_pubkey, false),
-        AccountMeta::new(*deposit_token_b_pubkey, false),
-        AccountMeta::new(*swap_token_a_pubkey, false),
-        AccountMeta::new(*swap_token_b_pubkey, false),
-        AccountMeta::new(*pool_mint_pubkey, false),
-        AccountMeta::new(*destination_pubkey, false),
-        AccountMeta::new_readonly(*token_a_mint_pubkey, false),
-        AccountMeta::new_readonly(*token_b_mint_pubkey, false),
-        AccountMeta::new_readonly(*token_a_program_id, false),
-        AccountMeta::new_readonly(*token_b_program_id, false),
-        AccountMeta::new_readonly(*pool_token_program_id, false),
-    ];
-
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates a 'withdraw_all_token_types' instruction.
-pub fn withdraw_all_token_types(
-    program_id: &Pubkey,
-    pool_token_program_id: &Pubkey,
-    token_a_program_id: &Pubkey,
-    token_b_program_id: &Pubkey,
-    swap_pubkey: &Pubkey,
-    authority_pubkey: &Pubkey,
-    user_transfer_authority_pubkey: &Pubkey,
-    pool_mint_pubkey: &Pubkey,
-    source_pubkey: &Pubkey,
-    swap_token_a_pubkey: &Pubkey,
-    swap_token_b_pubkey: &Pubkey,
-    destination_token_a_pubkey: &Pubkey,
-    destination_token_b_pubkey: &Pubkey,
-    token_a_mint_pubkey: &Pubkey,
-    token_b_mint_pubkey: &Pubkey,
-    instruction: WithdrawAllTokenTypes,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::WithdrawAllTokenTypes(instruction).pack();
-
-    // 14 metas (D8: no fee account slot — protocol fees are SwapV2 counters).
-    let accounts = vec![
-        AccountMeta::new_readonly(*swap_pubkey, false),
-        AccountMeta::new_readonly(*authority_pubkey, false),
-        AccountMeta::new_readonly(*user_transfer_authority_pubkey, true),
-        AccountMeta::new(*pool_mint_pubkey, false),
-        AccountMeta::new(*source_pubkey, false),
-        AccountMeta::new(*swap_token_a_pubkey, false),
-        AccountMeta::new(*swap_token_b_pubkey, false),
-        AccountMeta::new(*destination_token_a_pubkey, false),
-        AccountMeta::new(*destination_token_b_pubkey, false),
-        AccountMeta::new_readonly(*token_a_mint_pubkey, false),
-        AccountMeta::new_readonly(*token_b_mint_pubkey, false),
-        AccountMeta::new_readonly(*pool_token_program_id, false),
-        AccountMeta::new_readonly(*token_a_program_id, false),
-        AccountMeta::new_readonly(*token_b_program_id, false),
-    ];
-
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates a 'deposit_single_token_type_exact_amount_in' instruction.
-pub fn deposit_single_token_type_exact_amount_in(
-    program_id: &Pubkey,
-    source_token_program_id: &Pubkey,
-    pool_token_program_id: &Pubkey,
-    swap_pubkey: &Pubkey,
-    authority_pubkey: &Pubkey,
-    user_transfer_authority_pubkey: &Pubkey,
-    source_token_pubkey: &Pubkey,
-    swap_token_a_pubkey: &Pubkey,
-    swap_token_b_pubkey: &Pubkey,
-    pool_mint_pubkey: &Pubkey,
-    destination_pubkey: &Pubkey,
-    source_mint_pubkey: &Pubkey,
-    instruction: DepositSingleTokenTypeExactAmountIn,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::DepositSingleTokenTypeExactAmountIn(instruction).pack();
-
-    let accounts = vec![
-        AccountMeta::new_readonly(*swap_pubkey, false),
-        AccountMeta::new_readonly(*authority_pubkey, false),
-        AccountMeta::new_readonly(*user_transfer_authority_pubkey, true),
-        AccountMeta::new(*source_token_pubkey, false),
-        AccountMeta::new(*swap_token_a_pubkey, false),
-        AccountMeta::new(*swap_token_b_pubkey, false),
-        AccountMeta::new(*pool_mint_pubkey, false),
-        AccountMeta::new(*destination_pubkey, false),
-        AccountMeta::new_readonly(*source_mint_pubkey, false),
-        AccountMeta::new_readonly(*source_token_program_id, false),
-        AccountMeta::new_readonly(*pool_token_program_id, false),
-    ];
-
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates a 'withdraw_single_token_type_exact_amount_out' instruction.
-pub fn withdraw_single_token_type_exact_amount_out(
-    program_id: &Pubkey,
-    pool_token_program_id: &Pubkey,
-    destination_token_program_id: &Pubkey,
-    swap_pubkey: &Pubkey,
-    authority_pubkey: &Pubkey,
-    user_transfer_authority_pubkey: &Pubkey,
-    pool_mint_pubkey: &Pubkey,
-    pool_token_source_pubkey: &Pubkey,
-    swap_token_a_pubkey: &Pubkey,
-    swap_token_b_pubkey: &Pubkey,
-    destination_pubkey: &Pubkey,
-    destination_mint_pubkey: &Pubkey,
-    instruction: WithdrawSingleTokenTypeExactAmountOut,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::WithdrawSingleTokenTypeExactAmountOut(instruction).pack();
-
-    // 11 metas (D9: no fee account slot).
-    let accounts = vec![
-        AccountMeta::new_readonly(*swap_pubkey, false),
-        AccountMeta::new_readonly(*authority_pubkey, false),
-        AccountMeta::new_readonly(*user_transfer_authority_pubkey, true),
-        AccountMeta::new(*pool_mint_pubkey, false),
-        AccountMeta::new(*pool_token_source_pubkey, false),
-        AccountMeta::new(*swap_token_a_pubkey, false),
-        AccountMeta::new(*swap_token_b_pubkey, false),
-        AccountMeta::new(*destination_pubkey, false),
-        AccountMeta::new_readonly(*destination_mint_pubkey, false),
-        AccountMeta::new_readonly(*pool_token_program_id, false),
-        AccountMeta::new_readonly(*destination_token_program_id, false),
-    ];
-
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates a 'swap' instruction.
+/// Creates a `swap` instruction.
+#[cfg(any(test, not(feature = "production")))]
 pub fn swap(
     program_id: &Pubkey,
     source_token_program_id: &Pubkey,
@@ -792,9 +609,7 @@ pub fn swap(
 ) -> Result<Instruction, ProgramError> {
     let data = SwapInstruction::Swap(instruction).pack();
 
-    // 13 metas, no optional trailing account (D7/D12): no fee slot, no host
-    // fee. meta[0] (swap state) is WRITABLE — the swap now writes the
-    // accrual counter (A10; on-chain client change).
+    // Meta 0 (swap state) is writable: the swap writes the fee counter.
     let accounts = vec![
         AccountMeta::new(*swap_pubkey, false),
         AccountMeta::new_readonly(*authority_pubkey, false),
@@ -816,684 +631,18 @@ pub fn swap(
         accounts,
         data,
     })
-}
-
-/// Creates a 'swap_exact_out' instruction. Same account layout as `swap`.
-pub fn swap_exact_out(
-    program_id: &Pubkey,
-    source_token_program_id: &Pubkey,
-    destination_token_program_id: &Pubkey,
-    pool_token_program_id: &Pubkey,
-    swap_pubkey: &Pubkey,
-    authority_pubkey: &Pubkey,
-    user_transfer_authority_pubkey: &Pubkey,
-    source_pubkey: &Pubkey,
-    swap_source_pubkey: &Pubkey,
-    swap_destination_pubkey: &Pubkey,
-    destination_pubkey: &Pubkey,
-    pool_mint_pubkey: &Pubkey,
-    source_mint_pubkey: &Pubkey,
-    destination_mint_pubkey: &Pubkey,
-    instruction: SwapExactOut,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::SwapExactOut(instruction).pack();
-
-    // 13 metas, meta[0] writable — same reasoning as `swap` above.
-    let accounts = vec![
-        AccountMeta::new(*swap_pubkey, false),
-        AccountMeta::new_readonly(*authority_pubkey, false),
-        AccountMeta::new_readonly(*user_transfer_authority_pubkey, true),
-        AccountMeta::new(*source_pubkey, false),
-        AccountMeta::new(*swap_source_pubkey, false),
-        AccountMeta::new(*swap_destination_pubkey, false),
-        AccountMeta::new(*destination_pubkey, false),
-        AccountMeta::new(*pool_mint_pubkey, false),
-        AccountMeta::new_readonly(*source_mint_pubkey, false),
-        AccountMeta::new_readonly(*destination_mint_pubkey, false),
-        AccountMeta::new_readonly(*source_token_program_id, false),
-        AccountMeta::new_readonly(*destination_token_program_id, false),
-        AccountMeta::new_readonly(*pool_token_program_id, false),
-    ];
-
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates an `initialize_config` instruction (tag 8).
-pub fn initialize_config(
-    program_id: &Pubkey,
-    payer_pubkey: &Pubkey,
-    upgrade_authority_pubkey: &Pubkey,
-    config_pubkey: &Pubkey,
-    programdata_pubkey: &Pubkey,
-    instruction: InitializeConfig,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::InitializeConfig(instruction).pack();
-    let accounts = vec![
-        AccountMeta::new(*payer_pubkey, true),
-        AccountMeta::new_readonly(*upgrade_authority_pubkey, true),
-        AccountMeta::new(*config_pubkey, false),
-        AccountMeta::new_readonly(*programdata_pubkey, false),
-        AccountMeta::new_readonly(solana_program::system_program::id(), false),
-    ];
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates a `set_treasury` instruction (tag 9).
-pub fn set_treasury(
-    program_id: &Pubkey,
-    config_pubkey: &Pubkey,
-    admin_pubkey: &Pubkey,
-    instruction: SetTreasury,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::SetTreasury(instruction).pack();
-    let accounts = vec![
-        AccountMeta::new(*config_pubkey, false),
-        AccountMeta::new_readonly(*admin_pubkey, true),
-    ];
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates a `transfer_admin` instruction (tag 10).
-pub fn transfer_admin(
-    program_id: &Pubkey,
-    config_pubkey: &Pubkey,
-    admin_pubkey: &Pubkey,
-    instruction: TransferAdmin,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::TransferAdmin(instruction).pack();
-    let accounts = vec![
-        AccountMeta::new(*config_pubkey, false),
-        AccountMeta::new_readonly(*admin_pubkey, true),
-    ];
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates an `accept_admin` instruction (tag 11).
-pub fn accept_admin(
-    program_id: &Pubkey,
-    config_pubkey: &Pubkey,
-    pending_admin_pubkey: &Pubkey,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::AcceptAdmin.pack();
-    let accounts = vec![
-        AccountMeta::new(*config_pubkey, false),
-        AccountMeta::new_readonly(*pending_admin_pubkey, true),
-    ];
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates a `collect_protocol_fees` instruction (tag 12). Every meta is
-/// non-signer — the instruction is permissionless by construction. Takes
-/// a token program PER SIDE (account 10 is appended, not inserted — see
-/// the `CollectProtocolFees` doc comment) so a mixed-vault pool (vault A
-/// and vault B under different token programs) can be served in one call.
-#[allow(clippy::too_many_arguments)]
-pub fn collect_protocol_fees(
-    program_id: &Pubkey,
-    pool_pubkey: &Pubkey,
-    pool_authority_pubkey: &Pubkey,
-    vault_a_pubkey: &Pubkey,
-    vault_b_pubkey: &Pubkey,
-    dest_a_pubkey: &Pubkey,
-    dest_b_pubkey: &Pubkey,
-    mint_a_pubkey: &Pubkey,
-    mint_b_pubkey: &Pubkey,
-    config_pubkey: &Pubkey,
-    token_program_a_pubkey: &Pubkey,
-    token_program_b_pubkey: &Pubkey,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::CollectProtocolFees.pack();
-    let accounts = vec![
-        AccountMeta::new(*pool_pubkey, false),
-        AccountMeta::new_readonly(*pool_authority_pubkey, false),
-        AccountMeta::new(*vault_a_pubkey, false),
-        AccountMeta::new(*vault_b_pubkey, false),
-        AccountMeta::new(*dest_a_pubkey, false),
-        AccountMeta::new(*dest_b_pubkey, false),
-        AccountMeta::new_readonly(*mint_a_pubkey, false),
-        AccountMeta::new_readonly(*mint_b_pubkey, false),
-        AccountMeta::new_readonly(*config_pubkey, false),
-        AccountMeta::new_readonly(*token_program_a_pubkey, false),
-        AccountMeta::new_readonly(*token_program_b_pubkey, false),
-    ];
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Creates a `set_pool_creation` instruction (tag 13).
-pub fn set_pool_creation(
-    program_id: &Pubkey,
-    config_pubkey: &Pubkey,
-    admin_pubkey: &Pubkey,
-    instruction: SetPoolCreation,
-) -> Result<Instruction, ProgramError> {
-    let data = SwapInstruction::SetPoolCreation(instruction).pack();
-    let accounts = vec![
-        AccountMeta::new(*config_pubkey, false),
-        AccountMeta::new_readonly(*admin_pubkey, true),
-    ];
-    Ok(Instruction {
-        program_id: *program_id,
-        accounts,
-        data,
-    })
-}
-
-/// Unpacks a reference from a bytes buffer.
-/// TODO actually pack / unpack instead of relying on normal memory layout.
-pub fn unpack<T>(input: &[u8]) -> Result<&T, ProgramError> {
-    if input.len() < size_of::<u8>() + size_of::<T>() {
-        return Err(ProgramError::InvalidAccountData);
-    }
-    #[allow(clippy::cast_ptr_alignment)]
-    let val: &T = unsafe { &*(&input[1] as *const u8 as *const T) };
-    Ok(val)
 }
 
 #[cfg(test)]
-mod tests {
-    use {super::*, crate::curve::base::CurveType, std::sync::Arc};
+mod builders;
+#[cfg(test)]
+pub use builders::*;
 
-    /// Tag 0 is a reserved unit variant: `pack` emits just
-    /// the tag byte; `unpack` ignores any trailing bytes (so an old-format
-    /// tag-0 payload — fees + curve, the pre-v2 `Initialize` shape —
-    /// still unpacks into `Self::Initialize`, letting the processor return
-    /// the NAMED error `InstructionRetired` downstream instead of a generic
-    /// unpack failure).
-    #[test]
-    fn tag0_reserved() {
-        let check = SwapInstruction::Initialize;
-        assert_eq!(check.pack(), vec![0u8]);
-        assert_eq!(SwapInstruction::unpack(&[0u8]).unwrap(), check);
+#[cfg(test)]
+mod tests;
 
-        // Old-format payload (arbitrary trailing bytes) still unpacks as the
-        // reserved variant — trailing bytes are ignored, never rejected.
-        let mut legacy_tag0 = vec![0u8];
-        legacy_tag0.extend_from_slice(&[0xAAu8; 97]); // Fees::LEN + SwapCurve::LEN-ish junk
-        assert_eq!(SwapInstruction::unpack(&legacy_tag0).unwrap(), check);
-    }
-
-    #[test]
-    fn pack_create_pool() {
-        let fees = Fees {
-            trade_fee_numerator: 25,
-            trade_fee_denominator: 10_000,
-            owner_trade_fee_numerator: 5,
-            owner_trade_fee_denominator: 10_000,
-            owner_withdraw_fee_numerator: 0,
-            owner_withdraw_fee_denominator: 10_000,
-            host_fee_numerator: 0,
-            host_fee_denominator: 10_000,
-        };
-        let curve_type = CurveType::ConstantProduct;
-        let calculator = Arc::new(crate::curve::constant_product::ConstantProductCurve {});
-        let swap_curve = SwapCurve {
-            curve_type,
-            calculator,
-        };
-        let fee_bps: u16 = 30;
-        let pool_bump: u8 = 254;
-        let lp_bump: u8 = 253;
-        let check = SwapInstruction::CreatePool(CreatePool {
-            fees: fees.clone(),
-            swap_curve: swap_curve.clone(),
-            fee_bps,
-            pool_bump,
-            lp_bump,
-        });
-        let packed = check.pack();
-        // [7][fee_bps u16][pool_bump][lp_bump][fees(Fees::LEN)][swap_curve(SwapCurve::LEN)]
-        let mut expect = vec![7u8];
-        expect.extend_from_slice(&fee_bps.to_le_bytes());
-        expect.push(pool_bump);
-        expect.push(lp_bump);
-        let mut fees_slice = [0u8; Fees::LEN];
-        Pack::pack_into_slice(&fees, &mut fees_slice[..]);
-        expect.extend_from_slice(&fees_slice);
-        let mut curve_slice = [0u8; SwapCurve::LEN];
-        Pack::pack_into_slice(&swap_curve, &mut curve_slice[..]);
-        expect.extend_from_slice(&curve_slice);
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&packed).unwrap();
-        assert_eq!(unpacked, check);
-    }
-
-    #[test]
-    fn pack_swap() {
-        let amount_in: u64 = 2;
-        let minimum_amount_out: u64 = 10;
-        let check = SwapInstruction::Swap(Swap {
-            amount_in,
-            minimum_amount_out,
-        });
-        let packed = check.pack();
-        let mut expect = vec![1];
-        expect.extend_from_slice(&amount_in.to_le_bytes());
-        expect.extend_from_slice(&minimum_amount_out.to_le_bytes());
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&expect).unwrap();
-        assert_eq!(unpacked, check);
-    }
-
-    #[test]
-    fn pack_deposit() {
-        let pool_token_amount: u64 = 5;
-        let maximum_token_a_amount: u64 = 10;
-        let maximum_token_b_amount: u64 = 20;
-        let check = SwapInstruction::DepositAllTokenTypes(DepositAllTokenTypes {
-            pool_token_amount,
-            maximum_token_a_amount,
-            maximum_token_b_amount,
-        });
-        let packed = check.pack();
-        let mut expect = vec![2];
-        expect.extend_from_slice(&pool_token_amount.to_le_bytes());
-        expect.extend_from_slice(&maximum_token_a_amount.to_le_bytes());
-        expect.extend_from_slice(&maximum_token_b_amount.to_le_bytes());
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&expect).unwrap();
-        assert_eq!(unpacked, check);
-    }
-
-    #[test]
-    fn pack_withdraw() {
-        let pool_token_amount: u64 = 1212438012089;
-        let minimum_token_a_amount: u64 = 102198761982612;
-        let minimum_token_b_amount: u64 = 2011239855213;
-        let check = SwapInstruction::WithdrawAllTokenTypes(WithdrawAllTokenTypes {
-            pool_token_amount,
-            minimum_token_a_amount,
-            minimum_token_b_amount,
-        });
-        let packed = check.pack();
-        let mut expect = vec![3];
-        expect.extend_from_slice(&pool_token_amount.to_le_bytes());
-        expect.extend_from_slice(&minimum_token_a_amount.to_le_bytes());
-        expect.extend_from_slice(&minimum_token_b_amount.to_le_bytes());
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&expect).unwrap();
-        assert_eq!(unpacked, check);
-    }
-
-    #[test]
-    fn pack_deposit_one_exact_in() {
-        let source_token_amount: u64 = 10;
-        let minimum_pool_token_amount: u64 = 5;
-        let check = SwapInstruction::DepositSingleTokenTypeExactAmountIn(
-            DepositSingleTokenTypeExactAmountIn {
-                source_token_amount,
-                minimum_pool_token_amount,
-            },
-        );
-        let packed = check.pack();
-        let mut expect = vec![4];
-        expect.extend_from_slice(&source_token_amount.to_le_bytes());
-        expect.extend_from_slice(&minimum_pool_token_amount.to_le_bytes());
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&expect).unwrap();
-        assert_eq!(unpacked, check);
-    }
-
-    /// Golden-vector fixtures shared with the Solidity router tests
-    /// (contracts/test/vectors/*.hex) — see docs on `golden_vectors` below.
-    fn decode_hex_vector(s: &str) -> Vec<u8> {
-        let s = s.trim().trim_start_matches("0x");
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
-    /// Pins the router's CPI byte encoding against the SAME file the
-    /// Solidity `RomeDexRouter` recorder tests assert against — a mismatch
-    /// here means the router encodes a different instruction than this
-    /// program parses, independent of which side is "wrong".
-    #[test]
-    fn golden_vectors() {
-        let dex_swap = decode_hex_vector(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_swap.hex"
-        )));
-        let check = SwapInstruction::Swap(Swap {
-            amount_in: 0x0102030405060708,
-            minimum_amount_out: 0x1112131415161718,
-        });
-        assert_eq!(check.pack(), dex_swap);
-        assert_eq!(SwapInstruction::unpack(&dex_swap).unwrap(), check);
-
-        let dex_exact_out = decode_hex_vector(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_exact_out.hex"
-        )));
-        let check = SwapInstruction::SwapExactOut(SwapExactOut {
-            amount_out: 0x6162636465666768,
-            maximum_amount_in: 0x7172737475767778,
-        });
-        assert_eq!(check.pack(), dex_exact_out);
-        assert_eq!(SwapInstruction::unpack(&dex_exact_out).unwrap(), check);
-
-        let dex_deposit = decode_hex_vector(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_deposit.hex"
-        )));
-        let check = SwapInstruction::DepositAllTokenTypes(DepositAllTokenTypes {
-            pool_token_amount: 0x0102030405060708,
-            maximum_token_a_amount: 0x1112131415161718,
-            maximum_token_b_amount: 0x2122232425262728,
-        });
-        assert_eq!(check.pack(), dex_deposit);
-        assert_eq!(SwapInstruction::unpack(&dex_deposit).unwrap(), check);
-
-        let dex_withdraw = decode_hex_vector(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_withdraw.hex"
-        )));
-        let check = SwapInstruction::WithdrawAllTokenTypes(WithdrawAllTokenTypes {
-            pool_token_amount: 0x3132333435363738,
-            minimum_token_a_amount: 0x4142434445464748,
-            minimum_token_b_amount: 0x5152535455565758,
-        });
-        assert_eq!(check.pack(), dex_withdraw);
-        assert_eq!(SwapInstruction::unpack(&dex_withdraw).unwrap(), check);
-
-        // u64::MAX / 0 boundary — an endianness or off-by-one mutation on the
-        // top byte can hide in a mid-range value; the all-0xFF pattern can't.
-        let dex_swap_boundary = decode_hex_vector(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_swap_boundary.hex"
-        )));
-        let check = SwapInstruction::Swap(Swap {
-            amount_in: u64::MAX,
-            minimum_amount_out: 0,
-        });
-        assert_eq!(check.pack(), dex_swap_boundary);
-        assert_eq!(SwapInstruction::unpack(&dex_swap_boundary).unwrap(), check);
-    }
-
-    // `golden_vector_genesis_initialize` (tag-0 Initialize genesis-ceremony
-    // encoding, and its fixture `contracts/test/vectors/dex_genesis_initialize.hex`)
-    // deleted for real (the design record): the JS ceremony it
-    // mirrored is rebuilt on CreatePool + InitializeConfig — see
-    // `golden_vector_create_pool_data` / `golden_vector_initialize_config_data`
-    // below, which are the live replacements.
-
-    /// Golden vector shared with the harness pool encoder
-    /// (`harness/createPoolLib.mjs::createPoolData`) — packs a FIXED
-    /// `CreatePool` instruction and writes it to
-    /// `contracts/test/vectors/dex_create_pool_data.hex`. Layout:
-    /// `[7][fee_bps u16][pool_bump][lp_bump][fees(64)][swap_curve(33)]`.
-    #[test]
-    fn golden_vector_create_pool_data() {
-        let fees = Fees {
-            trade_fee_numerator: 25,
-            trade_fee_denominator: 10_000,
-            owner_trade_fee_numerator: 5,
-            owner_trade_fee_denominator: 10_000,
-            owner_withdraw_fee_numerator: 0,
-            owner_withdraw_fee_denominator: 0,
-            host_fee_numerator: 0,
-            host_fee_denominator: 0,
-        };
-        let swap_curve = SwapCurve {
-            curve_type: CurveType::ConstantProduct,
-            calculator: Arc::new(crate::curve::constant_product::ConstantProductCurve {}),
-        };
-        let check = SwapInstruction::CreatePool(CreatePool {
-            fees,
-            swap_curve,
-            fee_bps: 30,
-            pool_bump: 254,
-            lp_bump: 253,
-        });
-        let packed = check.pack();
-        assert_eq!(packed.len(), 102);
-
-        let hex = format!("0x{}", packed.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_create_pool_data.hex"
-        );
-        std::fs::write(path, &hex).expect("write dex_create_pool_data.hex");
-        let read_back = std::fs::read_to_string(path).unwrap();
-        assert_eq!(read_back, hex);
-
-        assert_eq!(SwapInstruction::unpack(&packed).unwrap(), check);
-    }
-
-    /// Golden vector for the on-chain `InitializeConfig` data layout —
-    /// packs a FIXED `InitializeConfig`
-    /// instruction and writes it to
-    /// `contracts/test/vectors/dex_initialize_config_data.hex`. Layout:
-    /// `[8][admin:32][treasury:32][mode:1]`, same fixture values as
-    /// `pack_initialize_config` above.
-    #[test]
-    fn golden_vector_initialize_config_data() {
-        let admin = Pubkey::new_from_array([11u8; 32]);
-        let treasury = Pubkey::new_from_array([22u8; 32]);
-        let check = SwapInstruction::InitializeConfig(InitializeConfig {
-            admin,
-            treasury,
-            mode: 1,
-        });
-        let packed = check.pack();
-        assert_eq!(packed.len(), 66);
-
-        let hex = format!("0x{}", packed.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_initialize_config_data.hex"
-        );
-        std::fs::write(path, &hex).expect("write dex_initialize_config_data.hex");
-        let read_back = std::fs::read_to_string(path).unwrap();
-        assert_eq!(read_back, hex);
-
-        assert_eq!(SwapInstruction::unpack(&packed).unwrap(), check);
-    }
-
-    /// Tag 8, exact packed byte vector: `[8][admin:32][treasury:32][mode:1]`
-    /// — 66 bytes total (65-byte payload + tag).
-    #[test]
-    fn pack_initialize_config() {
-        let admin = Pubkey::new_from_array([11u8; 32]);
-        let treasury = Pubkey::new_from_array([22u8; 32]);
-        let mode: u8 = 1;
-        let check = SwapInstruction::InitializeConfig(InitializeConfig {
-            admin,
-            treasury,
-            mode,
-        });
-        let packed = check.pack();
-        let mut expect = vec![8u8];
-        expect.extend_from_slice(admin.as_ref());
-        expect.extend_from_slice(treasury.as_ref());
-        expect.push(mode);
-        assert_eq!(expect.len(), 66);
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&expect).unwrap();
-        assert_eq!(unpacked, check);
-    }
-
-    #[test]
-    fn pack_set_treasury() {
-        let treasury = Pubkey::new_from_array([33u8; 32]);
-        let check = SwapInstruction::SetTreasury(SetTreasury { treasury });
-        let packed = check.pack();
-        let mut expect = vec![9u8];
-        expect.extend_from_slice(treasury.as_ref());
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&expect).unwrap();
-        assert_eq!(unpacked, check);
-    }
-
-    /// Golden vector shared with the SDK builder tests
-    /// (`sdk/rome-dex.ts::buildSetTreasury`, pinned in
-    /// `harness/rome-dex-sdk.test.mjs`) — SAME fixture value as
-    /// `pack_set_treasury` above, additionally WRITTEN to
-    /// `contracts/test/vectors/dex_set_treasury_data.hex` so the SDK can
-    /// byte-compare against a Rust-generated fixture rather than a
-    /// hand-copied constant.
-    #[test]
-    fn golden_vector_set_treasury_data() {
-        let treasury = Pubkey::new_from_array([33u8; 32]);
-        let check = SwapInstruction::SetTreasury(SetTreasury { treasury });
-        let packed = check.pack();
-        assert_eq!(packed.len(), 33);
-
-        let hex = format!("0x{}", packed.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_set_treasury_data.hex"
-        );
-        std::fs::write(path, &hex).expect("write dex_set_treasury_data.hex");
-        let read_back = std::fs::read_to_string(path).unwrap();
-        assert_eq!(read_back, hex);
-
-        assert_eq!(SwapInstruction::unpack(&packed).unwrap(), check);
-    }
-
-    #[test]
-    fn pack_transfer_admin() {
-        let pending_admin = Pubkey::new_from_array([44u8; 32]);
-        let check = SwapInstruction::TransferAdmin(TransferAdmin { pending_admin });
-        let packed = check.pack();
-        let mut expect = vec![10u8];
-        expect.extend_from_slice(pending_admin.as_ref());
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&expect).unwrap();
-        assert_eq!(unpacked, check);
-    }
-
-    /// Golden vector shared with `sdk/rome-dex.ts::buildTransferAdmin` — same
-    /// fixture as `pack_transfer_admin`, written to
-    /// `contracts/test/vectors/dex_transfer_admin_data.hex`.
-    #[test]
-    fn golden_vector_transfer_admin_data() {
-        let pending_admin = Pubkey::new_from_array([44u8; 32]);
-        let check = SwapInstruction::TransferAdmin(TransferAdmin { pending_admin });
-        let packed = check.pack();
-        assert_eq!(packed.len(), 33);
-
-        let hex = format!("0x{}", packed.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_transfer_admin_data.hex"
-        );
-        std::fs::write(path, &hex).expect("write dex_transfer_admin_data.hex");
-        let read_back = std::fs::read_to_string(path).unwrap();
-        assert_eq!(read_back, hex);
-
-        assert_eq!(SwapInstruction::unpack(&packed).unwrap(), check);
-    }
-
-    /// Zero-payload tags (11, 12): pack emits just the tag byte; unpack
-    /// ignores trailing bytes — same discipline as tag 0 (`tag0_reserved`).
-    #[test]
-    fn pack_accept_admin() {
-        let check = SwapInstruction::AcceptAdmin;
-        assert_eq!(check.pack(), vec![11u8]);
-        assert_eq!(SwapInstruction::unpack(&[11u8]).unwrap(), check);
-    }
-
-    /// Golden vector shared with `sdk/rome-dex.ts::buildAcceptAdmin` — the
-    /// tag-11 zero-payload byte, written to
-    /// `contracts/test/vectors/dex_accept_admin_data.hex`.
-    #[test]
-    fn golden_vector_accept_admin_data() {
-        let check = SwapInstruction::AcceptAdmin;
-        let packed = check.pack();
-        assert_eq!(packed, vec![11u8]);
-
-        let hex = format!("0x{}", packed.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_accept_admin_data.hex"
-        );
-        std::fs::write(path, &hex).expect("write dex_accept_admin_data.hex");
-        let read_back = std::fs::read_to_string(path).unwrap();
-        assert_eq!(read_back, hex);
-
-        assert_eq!(SwapInstruction::unpack(&packed).unwrap(), check);
-    }
-
-    #[test]
-    fn pack_collect_protocol_fees() {
-        let check = SwapInstruction::CollectProtocolFees;
-        assert_eq!(check.pack(), vec![12u8]);
-        assert_eq!(SwapInstruction::unpack(&[12u8]).unwrap(), check);
-    }
-
-    #[test]
-    fn pack_set_pool_creation() {
-        let mode: u8 = 1;
-        let check = SwapInstruction::SetPoolCreation(SetPoolCreation { mode });
-        let packed = check.pack();
-        let expect = vec![13u8, mode];
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&expect).unwrap();
-        assert_eq!(unpacked, check);
-    }
-
-    /// Golden vector shared with `sdk/rome-dex.ts::buildSetPoolCreation` —
-    /// same fixture (mode=1) as `pack_set_pool_creation`, written to
-    /// `contracts/test/vectors/dex_set_pool_creation_data.hex`.
-    #[test]
-    fn golden_vector_set_pool_creation_data() {
-        let mode: u8 = 1;
-        let check = SwapInstruction::SetPoolCreation(SetPoolCreation { mode });
-        let packed = check.pack();
-        assert_eq!(packed, vec![13u8, mode]);
-
-        let hex = format!("0x{}", packed.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/test/vectors/dex_set_pool_creation_data.hex"
-        );
-        std::fs::write(path, &hex).expect("write dex_set_pool_creation_data.hex");
-        let read_back = std::fs::read_to_string(path).unwrap();
-        assert_eq!(read_back, hex);
-
-        assert_eq!(SwapInstruction::unpack(&packed).unwrap(), check);
-    }
-
-    #[test]
-    fn pack_withdraw_one_exact_out() {
-        let destination_token_amount: u64 = 102198761982612;
-        let maximum_pool_token_amount: u64 = 1212438012089;
-        let check = SwapInstruction::WithdrawSingleTokenTypeExactAmountOut(
-            WithdrawSingleTokenTypeExactAmountOut {
-                destination_token_amount,
-                maximum_pool_token_amount,
-            },
-        );
-        let packed = check.pack();
-        let mut expect = vec![5];
-        expect.extend_from_slice(&destination_token_amount.to_le_bytes());
-        expect.extend_from_slice(&maximum_pool_token_amount.to_le_bytes());
-        assert_eq!(packed, expect);
-        let unpacked = SwapInstruction::unpack(&expect).unwrap();
-        assert_eq!(unpacked, check);
-    }
-}
+// ---
+// Derived from spl-token-swap (Solana Program Library), Copyright Solana Labs,
+// licensed under the Apache License, Version 2.0 (see LICENSES/Apache-2.0.txt).
+// Modified by Rome Protocol. Rome's modifications are under the Rome Protocol
+// licence (see LICENSE); the upstream portions remain under Apache-2.0. See NOTICE.

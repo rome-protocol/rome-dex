@@ -3,11 +3,12 @@ name = "rome-dex-clmm"
 version = "0.1.0"
 description = "Rome DEX concentrated-liquidity AMM — purpose-built lean native CLMM, dual-lane (Solana + EVM-via-CPI), authority-agnostic, PDA positions"
 authors = ["Rome Protocol"]
-license = "Apache-2.0"
+license-file = "../LICENSE"
 edition = "2021"
 
 [features]
 no-entrypoint = []
+mainnet = []
 
 [dependencies]
 arrayref = "0.3.9"

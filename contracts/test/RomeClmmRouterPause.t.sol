@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-Rome-Protocol
 pragma solidity 0.8.24;
 
 import {RomeClmmRouter} from "../src/RomeClmmRouter.sol";
@@ -11,7 +11,7 @@ interface IVm {
 }
 
 /// Pause + unregister security fix, mirrored onto the CLMM swap
-/// router. Unlike RomeDexRouter, this contract exposes exactly one trading
+/// router. This contract exposes exactly one trading
 /// function (swap) — liquidity ops stay on the direct CPI-precompile path
 /// (see the contract's SCOPE note) — so there is a single pause-blocks-swap
 /// test rather than one per function.

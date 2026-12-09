@@ -5,14 +5,12 @@ use {crate::error::OrderError, solana_program::program_error::ProgramError};
 /// Instructions accepted by the orders program.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OrderInstruction {
-    /// Place a limit or DCA order. Funds `amount_in_total` from the owner's
-    /// source account into the order's input escrow.
+    /// Place a limit or DCA order and fund the input escrow from the owner's account.
     ///
-    /// Accounts: `[order(w), owner(s), input_escrow(w), output_escrow(w),
-    /// owner_src(w), dst_ata, src_mint, dst_mint, pool, payer(s,w),
-    /// token_program, system_program]`.
+    /// Accounts: `[order(w), owner(s), input_escrow(w), owner_src(w), dst_ata,
+    /// src_mint, dst_mint, pool, payer(s,w), token_program, system_program]`.
     Place {
-        /// PDA-derivation nonce (with `owner`).
+        /// PDA nonce (with `owner`).
         nonce: u64,
         /// PDA bump for `[b"order", owner, nonce]`.
         bump: u8,
@@ -20,40 +18,41 @@ pub enum OrderInstruction {
         a_to_b: bool,
         /// Total input committed.
         amount_in_total: u64,
-        /// Input per execution (== total for a one-shot limit order).
+        /// Input per execution (equal to the total for a limit order).
         tranche_in: u64,
-        /// Minimum NET output per full tranche (0 = market).
+        /// Minimum net output per full tranche (above zero).
         min_out_per_tranche: u64,
-        /// DCA cadence seconds (0 = limit / one-shot).
+        /// DCA interval in seconds (0 = limit order).
         interval_secs: u64,
         /// Absolute unix expiry.
         expiry_ts: i64,
-        /// Keeper fee in bps of gross output (≤ MAX_KEEPER_FEE_BPS).
+        /// Keeper fee in bps of the input tranche (at most `MAX_KEEPER_FEE_BPS`).
         keeper_fee_bps: u16,
     },
-    /// Execute the next fillable tranche (permissionless).
+    /// Execute the next tranche (permissionless): pay the keeper fee from the input, then swap the rest
+    /// into the owner's account through the DEX.
     ///
-    /// Accounts: `[order(w), input_escrow(w), output_escrow(w), dst_ata(w),
-    /// keeper_fee(w), dex_program, pool, pool_authority, src_vault(w),
-    /// dst_vault(w), pool_mint(w), fee_account(w), src_mint, dst_mint,
-    /// token_program]`.
+    /// Accounts (13): `[order(w), input_escrow(w), dst_ata(w), keeper_fee(w), dex_program, pool(w),
+    /// pool_authority, src_vault(w), dst_vault(w), pool_mint(w), src_mint, dst_mint, token_program]`.
+    ///
+    /// For a native SOL output with no account at `dst_ata`, three more follow: `[temp_wsol(w),
+    /// keeper_rent(w), owner(w)]`. The swap pays `temp_wsol` (an order-PDA wSOL account funded by the
+    /// keeper); the program closes it, pays the owner plain lamports and returns the rent to
+    /// `keeper_rent`. When `dst_ata` exists they are not read.
     Execute,
-    /// Cancel an open order; refund the input escrow to the owner AND reclaim
-    /// all rent (escrow ATA + order state account) to the owner (owner signs).
+    /// Cancel an open order (owner signs): refund the escrow and return all rent to the owner.
+    /// A wSOL escrow is refunded as lamports only when `owner_src` is the owner's empty canonical wSOL
+    /// address; otherwise it goes to the owner's wSOL account.
     ///
     /// Accounts: `[order(w), owner(s,w), input_escrow(w), owner_src(w),
     /// token_program]`.
     Cancel,
-    /// Refund + fully close an expired order (permissionless); funds and rent
-    /// go only to the owner's own accounts.
+    /// Refund and close an expired order (permissionless); funds and rent go only to the owner.
     ///
     /// Accounts: `[order(w), owner(w), input_escrow(w), owner_src(w),
     /// token_program]`.
     CrankExpired,
-    /// Reclaim a FILLED order's rent (escrow ATA + state account) to the owner
-    /// (permissionless; a keeper can sweep). Any residue in the escrow (e.g. a
-    /// donation) is refunded to the owner first, since SPL `close_account`
-    /// reverts on a nonzero balance.
+    /// Close a filled order (permissionless): refund any escrow residue, then return all rent to the owner.
     ///
     /// Accounts: `[order(w), owner(w), input_escrow(w), owner_src(w),
     /// token_program]`.
@@ -106,69 +105,4 @@ impl OrderInstruction {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn place_roundtrip_fields() {
-        let mut data = vec![0u8]; // tag
-        data.extend_from_slice(&7u64.to_le_bytes()); // nonce
-        data.push(254); // bump
-        data.push(1); // a_to_b
-        data.extend_from_slice(&1_000_000u64.to_le_bytes()); // amount_in_total
-        data.extend_from_slice(&250_000u64.to_le_bytes()); // tranche_in
-        data.extend_from_slice(&990_000u64.to_le_bytes()); // min_out
-        data.extend_from_slice(&3_600u64.to_le_bytes()); // interval
-        data.extend_from_slice(&1_700_600_000i64.to_le_bytes()); // expiry
-        data.extend_from_slice(&10u16.to_le_bytes()); // keeper_fee_bps
-        match OrderInstruction::unpack(&data).unwrap() {
-            OrderInstruction::Place {
-                nonce,
-                bump,
-                a_to_b,
-                amount_in_total,
-                tranche_in,
-                min_out_per_tranche,
-                interval_secs,
-                expiry_ts,
-                keeper_fee_bps,
-            } => {
-                assert_eq!(nonce, 7);
-                assert_eq!(bump, 254);
-                assert!(a_to_b);
-                assert_eq!(amount_in_total, 1_000_000);
-                assert_eq!(tranche_in, 250_000);
-                assert_eq!(min_out_per_tranche, 990_000);
-                assert_eq!(interval_secs, 3_600);
-                assert_eq!(expiry_ts, 1_700_600_000);
-                assert_eq!(keeper_fee_bps, 10);
-            }
-            other => panic!("expected Place, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tags_map_to_variants() {
-        assert_eq!(OrderInstruction::unpack(&[1]).unwrap(), OrderInstruction::Execute);
-        assert_eq!(OrderInstruction::unpack(&[2]).unwrap(), OrderInstruction::Cancel);
-        assert_eq!(
-            OrderInstruction::unpack(&[3]).unwrap(),
-            OrderInstruction::CrankExpired
-        );
-        assert_eq!(
-            OrderInstruction::unpack(&[4]).unwrap(),
-            OrderInstruction::CloseFilled
-        );
-    }
-
-    #[test]
-    fn empty_and_unknown_tag_rejected() {
-        assert!(OrderInstruction::unpack(&[]).is_err());
-        assert!(OrderInstruction::unpack(&[9]).is_err());
-    }
-
-    #[test]
-    fn truncated_place_rejected() {
-        assert!(OrderInstruction::unpack(&[0, 1, 2, 3]).is_err());
-    }
-}
+mod tests;

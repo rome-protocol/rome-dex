@@ -2,8 +2,9 @@
 //
 // Hadrian runs an EIP-1559 + congestion-aware fee market:
 //   • eth_estimateGas simulates real swap calldata correctly (returns a sane
-//     number, no panic) → gasLimit = estimate × 1.3, with the 300M ceiling kept
-//     ONLY as a last-resort fallback when estimateGas errors.
+//     number, no panic) → gasLimit = estimate × 1.3. When the estimate fails,
+//     resolveGas throws GasEstimateError and the caller sends nothing (there is
+//     no fallback limit; see gasEstimate.mjs).
 //   • maxPriorityFeePerGas is a USER-CONTROLLABLE tip. Default = live
 //     eth_maxPriorityFeePerGas (congestion-aware; 0 when idle); the UI can
 //     override it via priorityFeeGwei.
@@ -14,10 +15,8 @@
 // Verified on Hadrian: type-2 swaps land, estimateGas×1.3 is a workable limit,
 // baseFee ≈ 0–1000 wei, maxFee = 2000 accepted.
 
-import { padRomeGas } from "@rome-protocol/sdk";
+import { gasLimitFromEstimate, GasEstimateError, EXACT_PAD_GAS } from "./gasEstimate.mjs";
 
-export const GAS_CEILING = 300_000_000n;          // fallback gasLimit if estimate errors
-// The ×1.3 estimate pad is provided by @rome-protocol/sdk padRomeGas().
 export const BASE_FEE_FLOOR = 1_000n;             // wei — keeps maxFee > 0 on idle devnet
 const GWEI = 1_000_000_000n;
 
@@ -37,6 +36,8 @@ export interface GasCall {
   value?: bigint;
   /** Optional user-chosen priority tip in gwei. Overrides the network default. */
   priorityFeeGwei?: number;
+  /** The gas-to-lamports top-up: its gas is its estimate to the unit, so the limit is estimate + EXACT_PAD_GAS, not x1.3. */
+  topUp?: boolean;
 }
 
 export interface GasFields {
@@ -81,16 +82,23 @@ function priorityFromGwei(gwei: number): bigint {
 
 /**
  * Resolve EIP-1559 fee fields + gasLimit for a Rome CPI tx.
- * gasLimit = eth_estimateGas(realTx) × 1.3; ceiling (300M) only on estimate error.
+ * gasLimit = eth_estimateGas(realTx) × 1.3. Throws GasEstimateError when the
+ * estimate fails: nothing may be sent then.
  * maxPriorityFeePerGas = priorityFeeGwei (if given) else network default.
  * maxFeePerGas = baseFee×2 + maxPriorityFeePerGas (baseFee floored, never 0).
  */
 export async function resolveGas(call: GasCall, evmRpc: string): Promise<GasFields> {
   const value = "0x" + (call.value ?? 0n).toString(16);
 
-  const [baseFee, networkPriority] = await Promise.all([
+  // The estimate does not depend on the fee reads, so all three go out together.
+  const estimate = rpc("eth_estimateGas", [{ from: call.from, to: call.to, data: call.data, value }], evmRpc)
+    .catch((e: unknown): never => {
+      throw new GasEstimateError(e instanceof Error ? e.message : String(e));
+    });
+  const [baseFee, networkPriority, est] = await Promise.all([
     resolveBaseFee(evmRpc),
     resolveDefaultPriority(evmRpc),
+    estimate,
   ]);
 
   const maxPriorityFeePerGas =
@@ -101,14 +109,7 @@ export async function resolveGas(call: GasCall, evmRpc: string): Promise<GasFiel
   const base = baseFee > 0n ? baseFee : BASE_FEE_FLOOR;
   const maxFeePerGas = base * 2n + maxPriorityFeePerGas;
 
-  let gasLimit = GAS_CEILING;
-  try {
-    const est = await rpc("eth_estimateGas", [{ from: call.from, to: call.to, data: call.data, value }], evmRpc);
-    if (!est.error && typeof est.result === "string") {
-      const scaled = padRomeGas(BigInt(est.result)); // ×1.3 via @rome-protocol/sdk
-      gasLimit = scaled > GAS_CEILING ? GAS_CEILING : scaled;
-    }
-  } catch { /* keep ceiling fallback */ }
+  const gasLimit = gasLimitFromEstimate(est, call.topUp ? { pad: EXACT_PAD_GAS } : {});
 
   return { maxFeePerGas, maxPriorityFeePerGas, gasLimit };
 }

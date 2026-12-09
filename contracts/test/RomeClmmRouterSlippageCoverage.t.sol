@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-Rome-Protocol
 pragma solidity 0.8.24;
 
 import {RomeClmmRouter} from "../src/RomeClmmRouter.sol";
@@ -16,8 +16,7 @@ interface IVm {
 /// slippage mirror (`OutBelowMinimum`) — this contract is NOT touched by
 /// this fix (its mirror already existed); these tests are mutation-proven by
 /// deleting the check in the source and confirming
-/// `test_clmm_swap_reverts_below_minOut` fails, then restoring it (see the
-/// report for the paste of that RED output).
+/// `test_clmm_swap_reverts_below_minOut` fails, then restoring it.
 contract RomeClmmRouterSlippageCoverageTest is StatefulCpiFixture {
     IVm constant vm = IVm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
 

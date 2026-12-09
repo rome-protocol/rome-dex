@@ -13,6 +13,7 @@ import {
   startFlow,
   stepFlow,
   succeedFlow,
+  confirmingFlow,
   failFlow,
   type FlowState,
   type FlowStep,
@@ -26,6 +27,7 @@ export interface ActionFlowApi {
   start(): void;
   step(id: string, state: FlowStepState): void;
   succeed(txHash: string, explorer?: string): void;
+  confirming(txHash: string, explorer?: string, note?: string): void;
   fail(note: string): void;
   reset(): void;
 }
@@ -41,11 +43,12 @@ export function useActionFlow(): ActionFlowApi {
   const start = useCallback(() => setFlow((f) => startFlow(f)), []);
   const step = useCallback((id: string, state: FlowStepState) => setFlow((f) => stepFlow(f, id, state)), []);
   const succeed = useCallback((txHash: string, explorer?: string) => setFlow((f) => succeedFlow(f, txHash, explorer)), []);
+  const confirming = useCallback((txHash: string, explorer?: string, note?: string) => setFlow((f) => confirmingFlow(f, txHash, explorer, note)), []);
   const fail = useCallback((note: string) => setFlow((f) => failFlow(f, note)), []);
   const reset = useCallback(() => setFlow(IDLE_FLOW), []);
 
   return useMemo(
-    () => ({ flow, plan, start, step, succeed, fail, reset }),
-    [flow, plan, start, step, succeed, fail, reset],
+    () => ({ flow, plan, start, step, succeed, confirming, fail, reset }),
+    [flow, plan, start, step, succeed, confirming, fail, reset],
   );
 }

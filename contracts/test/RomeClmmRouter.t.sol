@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-Rome-Protocol
 pragma solidity 0.8.24;
 
 import {RomeClmmRouter} from "../src/RomeClmmRouter.sol";
@@ -11,8 +11,8 @@ interface IVm {
 
 // Governance / registry unit tests for the CLMM swap router. Exercise only
 // pure storage + access-control + parameter-guard paths — no Rome precompiles —
-// so they run in plain forge. The swap path itself is covered on-chain by
-// harness/clmm.test.mjs (EVM-lane router swap).
+// so they run in plain forge. The swap path itself is covered on-chain
+// (EVM-lane router swap).
 contract RomeClmmRouterGovernanceTest {
     IVm constant vm = IVm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
     RomeClmmRouter router;

@@ -1,0 +1,23 @@
+{
+  "program": "cLMnFFfMWiY2112VJ57PjBmYRZkSBLxPnpd7DuzMS5i",
+  "pool": "GgKKoJgHbiTNmnHN2u5fJYUZ1eYHxgHRAiFJPzivnuZW",
+  "poolBump": 252,
+  "mint0": "So11111111111111111111111111111111111111112",
+  "mint1": "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So",
+  "vault0": "DWNuwmVsKKjbvJiXTfsRBciKpDfLYEpnPw3a8xEXffEN",
+  "vault1": "JE6TG8kFhtNQxvmaboUtxDPcX5qrSYFNr45wybNwZ8s8",
+  "feePips": 500,
+  "tickSpacing": 8,
+  "symbol0": "SOL",
+  "symbol1": "mSOL",
+  "decimals0": 9,
+  "decimals1": 9,
+  "tickArrays": {
+    "-2112": "FEPaPuEpJoMjXEQex7VSNFrWVq3WGejvhfVjBhJYriji",
+    "-1408": "AD5yeJWnHNntx4kaaUQMZg1hXqxo1uFN64Bja8VdY4Kk",
+    "-704": "GztrADkNLdoQXSU1Rhg8SkwBBTwDTzN5opaG7DMaH1YU"
+  },
+  "positionLower": -1032,
+  "positionUpper": -712,
+  "realizedRateMsolPerSol": 0.9165104
+}

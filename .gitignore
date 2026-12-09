@@ -7,16 +7,8 @@ program/*keypair*.json
 farm/*keypair*.json
 clmm/*keypair*.json
 
-# symlinked node_modules (dev convenience)
-harness/node_modules
-# sdk/ borrows the harness install via a symlink for typecheck + SDK tests
-sdk/node_modules
-
-# cu-delta measurement crate build output
-harness/cu-delta/target/
-
 # playwright-cli / design-review screenshot artifacts
 .playwright-cli/
 
-# deploy scripts resolve deps from harness (dev convenience)
-deploy/node_modules
+# the sdk has no node_modules of its own; a link to another package's is ignored
+sdk/node_modules

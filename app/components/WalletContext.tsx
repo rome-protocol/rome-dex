@@ -1,182 +1,190 @@
 "use client";
 
+// WalletContext — ONE connected wallet at a time.
+//
+// The nav has one control ("Connect wallet"); the chooser lists every wallet
+// installed in the browser, grouped under "EVM wallets" / "Solana wallets"
+// because several wallets support both and the group is what tells a person
+// which identity a row creates. Connecting a wallet of the other kind evicts
+// the current one — at the wallet too (its own disconnect()), so no extension
+// keeps a live session the site is not using. The rule is one pure function
+// (lib/walletSession.mjs::applyConnect) applied on every connect, including
+// the silent restore on load; consumers keep reading `evm` / `solana`, of
+// which at most one is ever non-null.
+
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { type WalletKind, type WalletState } from "@/lib/mode";
 import { connectSolWallet, detectSolWallets, reconnectSolWallet, setActiveSolWallet, type DetectedSolWallet } from "@/lib/solWallet";
 import { connectEvmWallet, detectEvmWallets, reconnectEvmWallet, setActiveEvmProvider, type DetectedEvmWallet } from "@/lib/evmWallet";
-import { rememberWallet, forgetWallet, rememberedWallets } from "@/lib/walletPersist";
+import { rememberWallet, forgetWallet, rememberedWallet } from "@/lib/walletPersist";
+import { applyConnect } from "@/lib/walletSession.mjs";
+import { WalletChooser } from "@/components/WalletChooser";
 
-// Per-lane error surface (e.g. no provider installed). null = no error.
-type WalletErrors = { evm: string | null; solana: string | null };
+export interface WalletChoice {
+  kind: WalletKind;
+  id: string;
+  label: string;
+  icon?: string;
+  evm?: DetectedEvmWallet;
+  sol?: DetectedSolWallet;
+}
 
 interface WalletCtx extends WalletState {
-  connect: (kind: WalletKind) => Promise<void>;
-  disconnect: (kind: WalletKind) => void;
+  /** The one connected wallet, or null. */
+  active: { kind: WalletKind; address: string } | null;
   anyConnected: boolean;
-  errors: WalletErrors;
+  /** Open the chooser (all installed wallets), or filtered to one kind. A single
+   *  matching wallet connects directly, unless `opts.chooser` asks for the window (Change wallet). */
+  connect: (kind?: WalletKind, opts?: { chooser?: boolean }) => Promise<void>;
+  /** Connect a specific row of the chooser. */
+  connectWith: (choice: WalletChoice) => Promise<void>;
+  /** Disconnect the connected wallet (or a named kind — a no-op if it is not the one). */
+  disconnect: (kind?: WalletKind) => void;
+  chooser: { open: boolean; choices: WalletChoice[]; empty: boolean };
+  closeChooser: () => void;
+  /** Connect in flight — every row disabled while it runs. */
+  connecting: string | null;
+  error: string | null;
+  /** The connected wallet's own name and logo (what it announced), when known. */
+  walletInfo: { label: string; icon?: string } | null;
+  /** True once the silent restore of the remembered wallet has finished (or there was none). */
+  ready: boolean;
 }
 
 const Ctx = createContext<WalletCtx | null>(null);
+const EMPTY: WalletState = { evm: null, solana: null };
+
+async function detectAll(kind?: WalletKind): Promise<WalletChoice[]> {
+  const out: WalletChoice[] = [];
+  if (kind !== "solana") {
+    for (const w of await detectEvmWallets()) out.push({ kind: "evm", id: w.id, label: w.label, icon: w.icon, evm: w });
+  }
+  if (kind !== "evm") {
+    for (const w of detectSolWallets()) out.push({ kind: "solana", id: w.id, label: w.label, icon: w.icon, sol: w });
+  }
+  return out;
+}
+
+// Drop the losing wallet's own session so the extension does not keep the
+// site connected while the app is not using it.
+function evictAtWallet(kind: WalletKind) {
+  if (kind === "evm") {
+    setActiveEvmProvider(null);
+  } else {
+    const sol = (window as Window & { solana?: { disconnect?: () => Promise<void> } }).solana;
+    sol?.disconnect?.().catch(() => {});
+    setActiveSolWallet(null);
+  }
+}
 
 export function WalletProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<WalletState>({ evm: null, solana: null });
-  const [errors, setErrors] = useState<WalletErrors>({ evm: null, solana: null });
-  // >1 wallet extension detected → the user picks; null = picker closed.
-  const [solChoices, setSolChoices] = useState<DetectedSolWallet[] | null>(null);
-  const [evmChoices, setEvmChoices] = useState<DetectedEvmWallet[] | null>(null);
+  const [state, setState] = useState<WalletState>(EMPTY);
+  const [chooserOpen, setChooserOpen] = useState(false);
+  const [choices, setChoices] = useState<WalletChoice[]>([]);
+  const [connecting, setConnecting] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [ready, setReady] = useState(false);
+  const [activeId, setActiveId] = useState<string | null>(null); // the connected wallet's id, so the chooser can mark its row
+  const [walletInfo, setWalletInfo] = useState<{ label: string; icon?: string } | null>(null);
 
-  const connectSol = useCallback(async (wallet: DetectedSolWallet) => {
-    setSolChoices(null);
-    try {
-      const pk = await connectSolWallet(wallet);
-      if (pk) {
-        setState((s) => ({ ...s, solana: pk }));
-        setErrors((e) => ({ ...e, solana: null }));
-        rememberWallet("solana", wallet.id);
-      }
-    } catch {
-      // User rejected
-    }
+  // The one place a connection is applied: state, eviction, memory.
+  const adopt = useCallback((kind: WalletKind, address: string, id: string, info?: { label: string; icon?: string }) => {
+    setState((s) => {
+      const { next, evict } = applyConnect(s, kind, address) as { next: WalletState; evict: WalletKind | null };
+      if (evict) evictAtWallet(evict);
+      return next;
+    });
+    rememberWallet(kind, id);
+    setActiveId(`${kind}:${id}`);
+    setWalletInfo(info ?? null);
+    setError(null);
   }, []);
 
-  const connectEvm = useCallback(async (wallet: DetectedEvmWallet) => {
-    setEvmChoices(null);
+  const connectWith = useCallback(async (choice: WalletChoice) => {
+    setConnecting(`${choice.kind}:${choice.id}`);
     try {
-      const addr = await connectEvmWallet(wallet);
-      if (addr) {
-        setState((s) => ({ ...s, evm: addr }));
-        setErrors((e) => ({ ...e, evm: null }));
-        rememberWallet("evm", wallet.id);
+      if (choice.kind === "evm" && choice.evm) {
+        const addr = await connectEvmWallet(choice.evm);
+        if (addr) adopt("evm", addr, choice.id, { label: choice.label, icon: choice.icon });
+      } else if (choice.kind === "solana" && choice.sol) {
+        const pk = await connectSolWallet(choice.sol);
+        if (pk) adopt("solana", pk, choice.id, { label: choice.label, icon: choice.icon });
       }
+      setChooserOpen(false);
     } catch {
-      // User rejected
+      // User rejected in the wallet — nothing changes.
+    } finally {
+      setConnecting(null);
     }
+  }, [adopt]);
+
+  const connect = useCallback(async (kind?: WalletKind, opts?: { chooser?: boolean }) => {
+    const found = await detectAll(kind);
+    if (found.length === 1 && !opts?.chooser) { await connectWith(found[0]); return; }
+    setChoices(found);
+    setChooserOpen(true); // several → the visitor chooses; none → the empty state
+  }, [connectWith]);
+
+  const disconnect = useCallback((kind?: WalletKind) => {
+    setState((s) => {
+      const current: WalletKind | null = s.evm ? "evm" : s.solana ? "solana" : null;
+      if (!current || (kind && kind !== current)) return s;
+      evictAtWallet(current);
+      return EMPTY;
+    });
+    setWalletInfo(null);
+    setActiveId(null);
+    forgetWallet(); // explicit disconnect wins over the wallet's site authorization
+    setChooserOpen(false);
   }, []);
 
-  // Silent session restore on load. The wallet keeps the site authorized
-  // across refreshes — the app just has to ask the SAME provider again,
-  // popup-free (eth_accounts / connect({ onlyIfTrusted })). A failed restore
-  // (revoked / no longer trusted) clears the memory: no error, no popup —
-  // the pill simply shows Connect again.
+  // Silent session restore on load — for THE remembered wallet only, popup-free
+  // (eth_accounts / connect({ onlyIfTrusted })). A failed restore (revoked /
+  // no longer trusted) clears the memory: no error, no popup.
   useEffect(() => {
     let live = true;
     (async () => {
-      const remembered = rememberedWallets();
-      if (remembered.evm) {
-        try {
-          const wallets = await detectEvmWallets();
-          const w = wallets.find((x) => x.id === remembered.evm);
+      const remembered = rememberedWallet();
+      if (!remembered) { if (live) setReady(true); return; }
+      try {
+        if (remembered.kind === "evm") {
+          const w = (await detectEvmWallets()).find((x) => x.id === remembered.id);
           const addr = w ? await reconnectEvmWallet(w) : null;
-          if (addr && live) {
-            setState((s) => ({ ...s, evm: addr }));
-          } else if (!addr) {
-            forgetWallet("evm");
-          }
-        } catch { forgetWallet("evm"); }
-      }
-      if (remembered.solana) {
-        try {
-          const wallets = detectSolWallets();
-          const w = wallets.find((x) => x.id === remembered.solana);
+          if (addr && live) adopt("evm", addr, remembered.id, w ? { label: w.label, icon: w.icon } : undefined); else if (!addr) forgetWallet();
+        } else {
+          const w = detectSolWallets().find((x) => x.id === remembered.id);
           const pk = w ? await reconnectSolWallet(w) : null;
-          if (pk && live) {
-            setState((s) => ({ ...s, solana: pk }));
-          } else if (!pk) {
-            forgetWallet("solana");
-          }
-        } catch { forgetWallet("solana"); }
-      }
+          if (pk && live) adopt("solana", pk, remembered.id, w ? { label: w.label, icon: w.icon } : undefined); else if (!pk) forgetWallet();
+        }
+      } catch { forgetWallet(); }
+      if (live) setReady(true);
     })();
     return () => { live = false; };
-  }, []);
+  }, [adopt]);
 
-  const connect = useCallback(async (kind: WalletKind) => {
-    if (kind === "evm") {
-      const wallets = await detectEvmWallets();
-      if (wallets.length === 0) {
-        // No injected provider — surface an error, never a fake address.
-        setErrors((e) => ({ ...e, evm: "No EVM wallet detected" }));
-        return;
-      }
-      if (wallets.length === 1) {
-        await connectEvm(wallets[0]);
-        return;
-      }
-      setEvmChoices(wallets); // several installed → user chooses
-    } else {
-      const wallets = detectSolWallets();
-      if (wallets.length === 0) {
-        // No injected provider — surface an error, never a fake address.
-        setErrors((e) => ({ ...e, solana: "No Solana wallet detected" }));
-        return;
-      }
-      if (wallets.length === 1) {
-        await connectSol(wallets[0]);
-        return;
-      }
-      setSolChoices(wallets); // several installed → user chooses
-    }
-  }, [connectEvm, connectSol]);
-
-  const disconnect = useCallback((kind: WalletKind) => {
-    setState((s) => ({ ...s, [kind]: null }));
-    forgetWallet(kind); // explicit disconnect wins over the wallet's site authorization
-    if (kind === "evm") {
-      setActiveEvmProvider(null);
-    } else {
-      const sol = (window as Window & { solana?: { disconnect?: () => Promise<void> } }).solana;
-      sol?.disconnect?.().catch(() => {});
-      setActiveSolWallet(null);
-    }
-  }, []);
-
-  const value = useMemo<WalletCtx>(
-    () => ({
+  const value = useMemo<WalletCtx>(() => {
+    const active = state.evm ? { kind: "evm" as const, address: state.evm } : state.solana ? { kind: "solana" as const, address: state.solana } : null;
+    return {
       ...state,
-      anyConnected: Boolean(state.evm || state.solana),
+      active,
+      anyConnected: active !== null,
       connect,
+      connectWith,
       disconnect,
-      errors,
-    }),
-    [state, connect, disconnect, errors],
-  );
+      chooser: { open: chooserOpen, choices, empty: choices.length === 0 },
+      closeChooser: () => setChooserOpen(false),
+      connecting,
+      error,
+      walletInfo,
+      ready,
+    };
+  }, [state, connect, connectWith, disconnect, chooserOpen, choices, connecting, error, ready, walletInfo]);
 
   return (
     <Ctx.Provider value={value}>
       {children}
-      {evmChoices && (
-        <div className="confirm-modal-overlay" onClick={() => setEvmChoices(null)}>
-          <div className="confirm-modal" data-testid="evm-wallet-picker" onClick={(e) => e.stopPropagation()}>
-            <h3>Connect an EVM wallet</h3>
-            <div className="modal-actions" style={{ flexDirection: "column" }}>
-              {evmChoices.map((w) => (
-                <button key={w.id} className="btn" data-testid={`evm-wallet-option-${w.id}`} onClick={() => connectEvm(w)}>
-                  {w.icon ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img src={w.icon} alt="" width={18} height={18} style={{ verticalAlign: "middle", marginRight: 8 }} />
-                  ) : (
-                    "◆ "
-                  )}
-                  {w.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-      {solChoices && (
-        <div className="confirm-modal-overlay" onClick={() => setSolChoices(null)}>
-          <div className="confirm-modal" data-testid="sol-wallet-picker" onClick={(e) => e.stopPropagation()}>
-            <h3>Connect a Solana wallet</h3>
-            <div className="modal-actions" style={{ flexDirection: "column" }}>
-              {solChoices.map((w) => (
-                <button key={w.id} className="btn" data-testid={`sol-wallet-option-${w.id}`} onClick={() => connectSol(w)}>
-                  ◎ {w.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
+      {chooserOpen && (
+        <WalletChooser rows={choices} connecting={connecting} connectedKey={state.evm || state.solana ? activeId : null} onConnect={(r) => { const c = choices.find((x) => x.kind === r.kind && x.id === r.id); if (c) void connectWith(c); }} onClose={() => setChooserOpen(false)} />
       )}
     </Ctx.Provider>
   );

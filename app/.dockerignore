@@ -10,3 +10,4 @@ test-results
 Dockerfile
 .dockerignore
 tsconfig.tsbuildinfo
+playwright.config.ts

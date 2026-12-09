@@ -1,0 +1,44 @@
+name: Bug report
+description: Something did not work as the README says.
+title: "Bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a question, please start a thread in [Discussions](https://github.com/rome-protocol/rome-dex/discussions).
+        Never paste a keypair, a seed phrase or the contents of a key file.
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part
+      options:
+        - program (swap)
+        - clmm
+        - orders
+        - farm
+        - sdk
+        - app
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit
+      description: The commit you run.
+    validations:
+      required: true
+  - type: textarea
+    id: ran
+    attributes:
+      label: What you ran
+      description: The commands or clicks, in order, and the chain and wallet lane (Solana or EVM) you used.
+    validations:
+      required: true
+  - type: textarea
+    id: saw
+    attributes:
+      label: What you saw
+      description: What happened, and what you expected instead. Include the error name if there is one.
+    validations:
+      required: true

@@ -2,10 +2,10 @@
 // Standing rule: creation is part of the flow, never a separate step, and a
 // brand-new wallet (no ATAs, plain SOL only) must succeed. These builders
 // prepend idempotent ATA creation + native-SOL wrap ixs to swap/deposit/
-// withdraw txs, mirroring what the EVM lane's router does in-flow (#14).
+// withdraw txs, mirroring what the EVM lane does before its call.
 // Pure logic, no browser / no RPC.
 
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 import { PublicKey, SystemProgram } from "@solana/web3.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,

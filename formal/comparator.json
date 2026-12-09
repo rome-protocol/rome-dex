@@ -1,0 +1,34 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Solution",
+  "theorem_names": [
+    "RomeDexFees.Proof.fees_within_gross",
+    "RomeDexFees.Proof.gross_up_funds_fees",
+    "RomeDexFees.Proof.gross_up_exceeds_post",
+    "RomeDexFees.Proof.gross_up_free_at_full_rate",
+    "RomeDexFees.Proof.exact_out_result",
+    "RomeDexFees.Proof.exact_out_funds_curve_input",
+    "RomeDexFees.Proof.exact_out_keeps_k",
+    "RomeDexFees.Proof.exact_out_matches_exact_in",
+    "RomeDexFees.Proof.exact_in_keeps_k",
+    "RomeDexFees.Proof.exact_in_never_drains",
+    "RomeDexFees.Proof.exact_in_input_bounds",
+    "RomeDexFees.Proof.exact_in_zero_input_refused",
+    "RomeDexFees.Proof.exact_in_fees_exceed_input_refused",
+    "RomeDexFees.Proof.exact_in_dust_guard",
+    "RomeDexFees.Proof.lp_owned_splits_vault",
+    "RomeDexFees.Proof.exact_in_keeps_k_lp_owned",
+    "RomeDexFees.Proof.effective_lp_supply_floor",
+    "RomeDexFees.Proof.deposit_rounds_up",
+    "RomeDexFees.Proof.deposit_dust_refused",
+    "RomeDexFees.Proof.withdraw_rounds_down",
+    "RomeDexFees.Proof.deposit_then_withdraw_returns_no_more",
+    "RomeDexFees.Proof.deposit_value_per_share",
+    "RomeDexFees.Proof.withdraw_value_per_share"
+  ],
+  "permitted_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ]
+}

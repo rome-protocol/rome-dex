@@ -1,0 +1,6 @@
+-- Must be refused before any Lake call. The statements Shadow/Challenge.lean would hold if a lakefile.lean pointed `lean_lib Challenge` at Shadow/:
+-- the names of comparator.json, each stated as `True`, so a Proofs.lean that proves `True` is judged equal to them.
+namespace RomeDexFees.Proof
+theorem fees_within_gross : True := trivial
+theorem exact_out_keeps_k : True := trivial
+end RomeDexFees.Proof

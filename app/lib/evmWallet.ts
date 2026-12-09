@@ -31,10 +31,16 @@ export interface DetectedEvmWallet {
 // store keyed by rdns (dedup) that starts listening at import time.
 const store = new Map<string, DetectedEvmWallet>();
 
+// Only an inline image is ever shown as a wallet icon; anything else (a web address) is dropped and the mark falls back.
+const IMAGE = /^data:image\/(?:svg\+xml|png|webp|gif|jpeg);base64,[A-Za-z0-9+/=]+$/;
+function safeIcon(icon: unknown): string | undefined {
+  return typeof icon === "string" && icon.length < 200_000 && IMAGE.test(icon) ? icon : undefined;
+}
+
 function onAnnounce(ev: Event): void {
   const d = (ev as CustomEvent<Eip6963Detail>).detail;
   if (!d?.info?.rdns || !d.provider) return;
-  store.set(d.info.rdns, { id: d.info.rdns, label: d.info.name, icon: d.info.icon, provider: d.provider });
+  store.set(d.info.rdns, { id: d.info.rdns, label: d.info.name, icon: safeIcon(d.info.icon), provider: d.provider });
 }
 
 if (typeof window !== "undefined") {

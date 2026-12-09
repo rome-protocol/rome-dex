@@ -1,11 +1,67 @@
 rome-dex
-Copyright 2026 Rome Protocol
+Copyright (c) 2026 Coin Vesting Inc. d/b/a Rome Protocol. All rights reserved.
 
-This product includes software derived from spl-token-swap
-(https://github.com/solana-labs/solana-program-library/tree/master/token-swap),
-Copyright Solana Labs, licensed under the Apache License, Version 2.0.
+Rome Protocol's own code in this repository is under the Rome Protocol licence
+in LICENSE. This repository also contains code derived from third-party
+projects. That code stays under its original licence for the upstream portions,
+as listed below. The licence texts are kept in LICENSES/.
 
-The constant-product AMM core in program/ is a fork of spl-token-swap.
-Modifications by Rome Protocol add: authority-agnostic instructions
-(dual-lane EVM + Solana access), an account-lean / ALT-friendly layout,
-and the dual-lane SDK/UI. See LICENSE for the Apache-2.0 terms.
+Upstream-derived parts
+----------------------
+
+1. program/ (crate rome-dex)
+
+   Source:    spl-token-swap, Solana Program Library
+              https://github.com/solana-labs/solana-program-library/tree/master/token-swap
+   Revision:  264ca72de06b0c2b45c0b15d298000fe3f82db2e (archived master; token-swap/program)
+   Copyright: Solana Labs
+   Licence:   Apache License, Version 2.0 (LICENSES/Apache-2.0.txt)
+
+   The constant-product AMM core is a fork of spl-token-swap.
+
+   a) Files modified by Rome Protocol:
+
+        program/src/{constraints,error,instruction,lib,processor,state}.rs
+        program/src/curve/{base,calculator,constant_price,constant_product,fees,mod,offset}.rs
+        program/Cargo.toml (package manifest)
+
+      Each of these files carries a notice saying so (at the end of the
+      source files, in a comment above the license field in the manifests). The
+      files split out of them keep the terms of the file they came from: the
+      test modules (program/src/**/tests.rs and test.rs),
+      program/src/instruction/builders.rs (upstream SPL instruction-builder
+      code), program/src/constraints/production_tests.rs and
+      program/src/overflow_canary.rs. Rome's
+      modifications add authority-agnostic instructions (dual-lane EVM + Solana
+      access), an account-lean and ALT-friendly layout, exact-out swaps,
+      CreatePool, protocol fee counters and the admin config. Under Apache-2.0
+      section 4, Rome's modifications are under the Rome Protocol licence
+      (LICENSE); the unmodified upstream portions remain under Apache-2.0.
+      program/src/config.rs and program/README.md were written by Rome and are
+      under the Rome Protocol licence.
+
+   b) Unmodified upstream files (Apache-2.0 only). These match upstream at the
+      revision above; Rome only appended a notice to the ones that carry source
+      comments:
+
+        program/src/entrypoint.rs
+        program/Xargo.toml
+        program/program-id.md
+        program/proptest-regressions/curve/constant_price/tests.txt
+
+Third-party dependencies
+------------------------
+
+Dependencies (for example the spl-token, spl-token-2022 and spl-math crates,
+npm packages) are not part of this repository and keep their own licences.
+
+Rome-written parts (Rome Protocol licence)
+------------------------------------------
+
+clmm/, farm/, orders/, contracts/, app/, sdk/, harness/, deploy/, scripts/,
+design/ and docs/ were written by Rome Protocol. See README.md, section
+"Licence".
+
+sdk/quote.mjs and app/lib/quote.ts are Rome-written; they re-implement the fee
+and curve arithmetic of program/src/curve/ (Apache-2.0, Solana Labs) so that
+off-chain quotes match on-chain results.

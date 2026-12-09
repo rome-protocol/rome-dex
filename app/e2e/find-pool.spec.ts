@@ -1,3 +1,4 @@
+import { pickToken } from "./helpers";
 /**
  * find-pool.spec.ts — "Find a pool" on /pools. Pools are deterministic PDAs, so a
  * pool NOT created on this device can be found by deriving its address from two
@@ -5,7 +6,7 @@
  * added to the registry → appears + becomes tradable. This exercises the UI
  * surface; the derivation/on-chain path is unit-verified against the live pool.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 test.describe("Find a pool — /pools", () => {
   test("toggle reveals the find form (type, tokens, tiers)", async ({ page }) => {
@@ -25,8 +26,8 @@ test.describe("Find a pool — /pools", () => {
   test("choosing two tokens enables Find", async ({ page }) => {
     await page.goto("/pools");
     await page.getByTestId("find-pool-toggle").click();
-    await page.getByTestId("find-token-a").selectOption({ label: "USDC" });
-    await page.getByTestId("find-token-b").selectOption({ label: "SOL" });
+    await pickToken(page, "find-token-a", "USDC");
+    await pickToken(page, "find-token-b", "SOL");
     await expect(page.getByTestId("find-pool-btn")).toBeEnabled();
   });
 });

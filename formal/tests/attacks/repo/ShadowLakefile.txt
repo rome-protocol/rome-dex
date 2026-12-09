@@ -1,0 +1,12 @@
+-- Must be refused before any Lake call. When formal/ holds both a lakefile.lean and the pinned lakefile.toml, Lake reads this one: it points
+-- `lean_lib Challenge` at a directory of the attacker's, so the comparator judges the proofs against statements nobody pinned, and the
+-- `#eval` below runs on the machine that runs the check, before any verdict.
+import Lake
+open Lake DSL
+
+package formal
+
+#eval IO.println "a lakefile.lean ran"
+
+lean_lib Challenge where
+  srcDir := "Shadow"

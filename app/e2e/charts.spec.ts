@@ -5,7 +5,7 @@
  * guards the pure predicate that gates it, and render.spec guarantees the
  * empty-path renders without console errors on every route).
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 import { isEmptySeries } from "@/components/Charts";
 
 test.describe("chart empty-series detection", () => {

@@ -3,11 +3,12 @@ name = "rome-dex-orders"
 version = "0.1.0"
 description = "Rome DEX limit-order + DCA program — permissionless keeper execution, dual-lane (Solana + EVM-via-CPI), authority-agnostic"
 authors = ["Rome Protocol"]
-license = "Apache-2.0"
+license-file = "../LICENSE"
 edition = "2021"
 
 [features]
 no-entrypoint = []
+mainnet = []
 
 [dependencies]
 arrayref = "0.3.9"
@@ -16,6 +17,8 @@ spl-token = { version = "7.0", features = ["no-entrypoint"] }
 thiserror = "2.0"
 
 [dev-dependencies]
+proptest = "1"
+rome-dex = { path = "../program", features = ["no-entrypoint"] }
 solana-sdk = "2.1.0"
 
 [lib]

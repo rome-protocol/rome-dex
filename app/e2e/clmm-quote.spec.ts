@@ -5,7 +5,7 @@
  * plus round-trips and the price↔tick UI helpers. If this drifts, the app
  * quotes a CLMM trade the chain won't honor.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 import {
   getSqrtPriceAtTick, getTickAtSqrtPrice, MIN_TICK, MAX_TICK,
   MIN_SQRT_PRICE, MAX_SQRT_PRICE, tickToPrice, priceToTick, sqrtPriceToPrice,

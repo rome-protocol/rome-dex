@@ -7,6 +7,7 @@
 // decimals() selector 0x313ce567 returns uint8. Addresses come from the
 // registry (chains/200010-hadrian/oracle.json); mirrored here so the pure SDK
 // stays dependency-free. If these drift in the registry, update both twins.
+// Hadrian: the 3600 s adapters the app uses (app/lib/registryFeeds.exceptions.json says why; the registry's plain 60 s ones revert StalePriceFeed).
 
 export const EVM_RPC = "https://hadrian-lt.testnet.romeprotocol.xyz/";
 
@@ -15,14 +16,14 @@ const SEL_LATEST_ROUND_DATA = "0xfeaf968c";
 const SEL_DECIMALS = "0x313ce567";
 
 // Staleness window: a feed is `stale` if its updatedAt is older than this.
-export const STALE_AFTER_SECONDS = 300; // ~5 min
+export const STALE_AFTER_SECONDS = 900; // the keeper refreshes about every 306 s; twin of app/lib/oracleGateway.mjs
 
 // Feed registry: symbol → { address, pair }. Canonical source is
 // registry chains/200010-hadrian/oracle.json.
 export const FEEDS = {
-  "SOL/USD": { address: "0x63C28E0adE03B38e32b9cD85f2dD9B9fbB89185F", pair: "SOL/USD" },
-  "USDC/USD": { address: "0xFf1adC858a6e16aD146b020da1CBfa5891a76f97", pair: "USDC/USD" },
-  "ETH/USD": { address: "0xbE869FCA226545927E671E60F32720dB9dEc5980", pair: "ETH/USD" },
+  "SOL/USD": { address: "0x76b92646D63FB1AFEa687C7Dac48b437bF99C1B4", pair: "SOL/USD" },
+  "USDC/USD": { address: "0x1dEcD0e03EFE962bfbc3168C0B03eB696e0Acd0d", pair: "USDC/USD" },
+  "ETH/USD": { address: "0xfA609C77bbBC4fD118Eea7f8f65B3407758E6E9A", pair: "ETH/USD" },
 };
 
 // Token symbol → feed pair. Wrapped Rome tokens alias to the underlying feed.

@@ -15,7 +15,7 @@ use {
         program_pack::Pack,
         pubkey::Pubkey,
         rent::Rent,
-        system_instruction,
+        system_instruction, system_program,
         sysvar::Sysvar,
     },
 };
@@ -143,24 +143,37 @@ impl Processor {
         if expected != *user_stake_ai.key {
             return Err(FarmError::AddressMismatch.into());
         }
-        if user_stake_ai.owner == program_id
-            && UserStake::unpack(&user_stake_ai.data.borrow())?.is_initialized
-        {
+        if user_stake_ai.owner == program_id {
+            // Ours already (created and packed in one instruction, so
+            // program-owned means initialized).
             return Err(FarmError::AlreadyInitialized.into());
+        }
+        // Grief-proof allocation: the target must be
+        // an EMPTY, system-owned account — lamports are fine (a third party
+        // can donate to any precomputable PDA; bare `create_account` would
+        // then fail forever), a foreign owner or existing data is not.
+        if *user_stake_ai.owner != system_program::id() || user_stake_ai.data_len() != 0 {
+            return Err(FarmError::IncompatibleTarget.into());
         }
 
         let rent = Rent::get()?;
-        let lamports = rent.minimum_balance(USER_STAKE_LEN);
+        let required = rent.minimum_balance(USER_STAKE_LEN);
+        let current = user_stake_ai.lamports();
+        if current < required {
+            invoke(
+                &system_instruction::transfer(payer_ai.key, user_stake_ai.key, required - current),
+                &[payer_ai.clone(), user_stake_ai.clone(), system_program_ai.clone()],
+            )?;
+        }
         let seeds: &[&[u8]] = &[farm_ai.key.as_ref(), authority_ai.key.as_ref(), &[bump]];
         invoke_signed(
-            &system_instruction::create_account(
-                payer_ai.key,
-                user_stake_ai.key,
-                lamports,
-                USER_STAKE_LEN as u64,
-                program_id,
-            ),
-            &[payer_ai.clone(), user_stake_ai.clone(), system_program_ai.clone()],
+            &system_instruction::allocate(user_stake_ai.key, USER_STAKE_LEN as u64),
+            &[user_stake_ai.clone(), system_program_ai.clone()],
+            &[seeds],
+        )?;
+        invoke_signed(
+            &system_instruction::assign(user_stake_ai.key, program_id),
+            &[user_stake_ai.clone(), system_program_ai.clone()],
             &[seeds],
         )?;
 
@@ -541,10 +554,10 @@ mod tests {
     // accounting only. `sol_get_clock_sysvar` has no such default (it returns
     // `UNSUPPORTED_SYSVAR`), so `Clock::get()` needs a stub installed.
     //
-    // Deviation from the brief: syscall stubs are process-global, but cargo
+    // Syscall stubs are process-global, but cargo
     // runs tests on separate OS threads by default, so a single global "now"
     // would race across tests. Installing the `SyscallStubs` impl happens once
-    // (`std::sync::Once`, as specified); the per-test clock value itself is
+    // (`std::sync::Once`); the per-test clock value itself is
     // carried in a `thread_local`, which each test sets right before calling
     // `Processor::process` and which is thread-safe under parallel test runs.
     use solana_program::program_option::COption;
@@ -568,6 +581,124 @@ mod tests {
             };
             unsafe { std::ptr::write(var_addr as *mut Clock, clock) };
             solana_program::entrypoint::SUCCESS
+        }
+
+        /// `Rent::default()` (not `Rent::free()`), so `minimum_balance` is a
+        /// real number the pre-fund tests can assert against.
+        fn sol_get_rent_sysvar(&self, var_addr: *mut u8) -> u64 {
+            unsafe { std::ptr::write(var_addr as *mut Rent, Rent::default()) };
+            solana_program::entrypoint::SUCCESS
+        }
+
+        /// System-program CPIs are mimicked (the `init_user_stake` tests need
+        /// real transfer/allocate/assign semantics — see `system_mimic`);
+        /// every other program keeps the pre-existing logged no-op `Ok`, so
+        /// the token-CPI tests above still assert STATE accounting only.
+        fn sol_invoke_signed(
+            &self,
+            instruction: &solana_program::instruction::Instruction,
+            account_infos: &[AccountInfo],
+            signers_seeds: &[&[&[u8]]],
+        ) -> ProgramResult {
+            if instruction.program_id != solana_program::system_program::id() {
+                return Ok(());
+            }
+            let program_id = INVOKING_PROGRAM.with(|p| p.get());
+            let mut infos = Vec::new();
+            for meta in &instruction.accounts {
+                for ai in account_infos {
+                    if *ai.key == meta.pubkey {
+                        let mut ai = ai.clone();
+                        for seeds in signers_seeds {
+                            if Pubkey::create_program_address(seeds, &program_id).ok() == Some(*ai.key) {
+                                ai.is_signer = true;
+                            }
+                        }
+                        infos.push(ai);
+                    }
+                }
+            }
+            system_mimic(&instruction.data, &infos)
+        }
+    }
+
+    thread_local! {
+        /// The program id the test under way invokes as — the seed-signer
+        /// derivation in `sol_invoke_signed` needs it (farm tests use a
+        /// fresh `Pubkey::new_unique()` program id per fixture).
+        static INVOKING_PROGRAM: Cell<Pubkey> = Cell::new(Pubkey::new_from_array([0u8; 32]));
+    }
+
+    /// Host mimic of the four system instructions this crate can issue.
+    /// Manual parse, no bincode: `[u32 LE tag][payload]`.
+    ///   0 CreateAccount `[u64 lamports][u64 space][32 owner]` — refuses a
+    ///     target that already holds lamports, exactly like the runtime
+    ///     (that refusal is the brick this crate avoids);
+    ///   1 Assign `[32 owner]`; 2 Transfer `[u64 lamports]`; 8 Allocate
+    ///     `[u64 space]` — grows the host `AccountInfo` via `resize`, which
+    ///     is why `Acc::with_capacity` exists.
+    fn system_mimic(data: &[u8], accounts: &[AccountInfo]) -> ProgramResult {
+        let tag = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        match tag {
+            0 => {
+                let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
+                let space = u64::from_le_bytes(data[12..20].try_into().unwrap()) as usize;
+                let owner = Pubkey::new_from_array(data[20..52].try_into().unwrap());
+                let (from, to) = (&accounts[0], &accounts[1]);
+                if !from.is_signer || !to.is_signer {
+                    return Err(ProgramError::MissingRequiredSignature);
+                }
+                if to.lamports() != 0 || to.data_len() != 0 || *to.owner != solana_program::system_program::id() {
+                    // SystemError::AccountAlreadyInUse on-chain
+                    return Err(ProgramError::Custom(0));
+                }
+                if from.lamports() < lamports {
+                    return Err(ProgramError::InsufficientFunds);
+                }
+                **from.try_borrow_mut_lamports()? -= lamports;
+                **to.try_borrow_mut_lamports()? += lamports;
+                to.resize(space)?;
+                to.assign(&owner);
+                Ok(())
+            }
+            1 => {
+                let owner = Pubkey::new_from_array(data[4..36].try_into().unwrap());
+                let target = &accounts[0];
+                if !target.is_signer {
+                    return Err(ProgramError::MissingRequiredSignature);
+                }
+                if *target.owner != solana_program::system_program::id() {
+                    return Err(ProgramError::Custom(0));
+                }
+                target.assign(&owner);
+                Ok(())
+            }
+            2 => {
+                let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
+                let (from, to) = (&accounts[0], &accounts[1]);
+                if !from.is_signer {
+                    return Err(ProgramError::MissingRequiredSignature);
+                }
+                if from.lamports() < lamports {
+                    return Err(ProgramError::InsufficientFunds);
+                }
+                **from.try_borrow_mut_lamports()? -= lamports;
+                **to.try_borrow_mut_lamports()? += lamports;
+                Ok(())
+            }
+            8 => {
+                let space = u64::from_le_bytes(data[4..12].try_into().unwrap()) as usize;
+                let target = &accounts[0];
+                if !target.is_signer {
+                    return Err(ProgramError::MissingRequiredSignature);
+                }
+                if *target.owner != solana_program::system_program::id() || target.data_len() != 0 {
+                    return Err(ProgramError::Custom(0));
+                }
+                target.resize(space)?;
+                Ok(())
+            }
+            _ => Err(ProgramError::InvalidInstructionData),
         }
     }
 
@@ -613,6 +744,19 @@ mod tests {
             acc.set_data(data);
             acc
         }
+        /// A ZERO-length account whose backing buffer can grow to `capacity`
+        /// bytes through `AccountInfo::resize` (the system mimic's Allocate).
+        /// The logical length lives in the 8-byte prefix, exactly where
+        /// `resize` writes it, so `data()` sees the post-allocate length.
+        fn with_capacity(key: Pubkey, owner: Pubkey, capacity: usize) -> Self {
+            let mut data = vec![0u8; 8 + capacity];
+            data[0..8].copy_from_slice(&0u64.to_le_bytes());
+            Acc { key, lamports: 0, data, owner, is_signer: false, is_writable: true }
+        }
+        fn lamports(mut self, lamports: u64) -> Self {
+            self.lamports = lamports;
+            self
+        }
         fn signer(mut self) -> Self {
             self.is_signer = true;
             self
@@ -622,26 +766,36 @@ mod tests {
             self
         }
         fn info(&mut self) -> AccountInfo<'_> {
+            let len = self.len();
             AccountInfo::new(
                 &self.key,
                 self.is_signer,
                 self.is_writable,
                 &mut self.lamports,
-                &mut self.data[8..],
+                &mut self.data[8..8 + len],
                 &self.owner,
                 false,
                 0,
             )
+        }
+        /// Logical length = the 8-byte prefix, which `set_data` /
+        /// `with_capacity` write and a mimicked Allocate (`AccountInfo::
+        /// resize`) rewrites in place — the prefix is authoritative, the
+        /// buffer beyond it is spare capacity.
+        fn len(&self) -> usize {
+            let n = u64::from_le_bytes(self.data[0..8].try_into().unwrap()) as usize;
+            n.min(self.data.len() - 8)
         }
         /// Logical account bytes, i.e. `data` minus the leading 8-byte slack
         /// `AccountInfo::resize` needs to write into. Tests that want to
         /// read or rewrite an account's contents must go through this /
         /// `set_data`, never the raw `data` field.
         fn data(&self) -> &[u8] {
-            &self.data[8..]
+            &self.data[8..8 + self.len()]
         }
         fn set_data(&mut self, data: Vec<u8>) {
             let mut buf = vec![0u8; 8 + data.len()];
+            buf[0..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
             buf[8..].copy_from_slice(&data);
             self.data = buf;
         }
@@ -750,9 +904,8 @@ mod tests {
         }
     }
 
-    // A-1: init_farm requires no signer today — an attacker who knows the
-    // (unsigned) farm keypair's pubkey can front-run InitFarm and install
-    // themselves as owner. RED before the fix: today this returns Ok.
+    // init_farm refuses when the farm account did not sign: without that, anyone who
+    // knows the farm keypair's pubkey could front-run InitFarm and install themselves as owner.
     #[test]
     fn init_farm_unsigned_frontrun_installs_attacker_owner() {
         let attacker = Pubkey::new_unique();
@@ -765,9 +918,8 @@ mod tests {
         assert!(!Farm::unpack(fx.farm.data()).unwrap().is_initialized);
     }
 
-    // A-2: companion guard — the legitimate creator (whose signature created
-    // the farm keypair account) still succeeds. Green both before and after
-    // the fix; not part of the RED set.
+    // Companion: the legitimate creator (whose signature created the farm keypair
+    // account) still succeeds.
     #[test]
     fn init_farm_succeeds_when_farm_keypair_signs() {
         let owner = Pubkey::new_unique();
@@ -780,9 +932,9 @@ mod tests {
         assert_eq!(farm.owner, owner);
     }
 
-    // B-1: an uncapped rate at init would permanently brick the farm's exit
-    // path once accrue overflows (see accrue_uncapped_rate_bricks_permanently
-    // in state.rs) — reject it at the door. RED before the fix: today Ok.
+    // An uncapped rate at init would permanently brick the farm's exit path once
+    // accrue overflows (see accrue_uncapped_rate_bricks_permanently in state.rs), so
+    // init_farm rejects it.
     #[test]
     fn init_farm_rejects_rate_above_cap() {
         let owner = Pubkey::new_unique();
@@ -793,8 +945,7 @@ mod tests {
         assert_eq!(err, FarmError::RewardRateTooHigh.into());
     }
 
-    // B-2: same cap enforced on the operator's runtime knob. RED before the
-    // fix: today Ok.
+    // The same cap is enforced on the operator's runtime knob.
     #[test]
     fn set_reward_per_second_rejects_rate_above_cap() {
         let program_id = Pubkey::new_unique();
@@ -826,9 +977,8 @@ mod tests {
         assert_eq!(err, FarmError::RewardRateTooHigh.into());
     }
 
-    // N3: pins the cap as inclusive — only cap+1 rejection (B-2, above) was
-    // covered before, so an off-by-one narrowing the check to `>=` would
-    // have gone unnoticed.
+    // Pins the cap as inclusive: the cap+1 rejection above alone would not catch an
+    // off-by-one narrowing the check to `>=`.
     #[test]
     fn set_reward_per_second_accepts_rate_at_cap() {
         let program_id = Pubkey::new_unique();
@@ -860,8 +1010,7 @@ mod tests {
         assert_eq!(Farm::unpack(farm_acc.data()).unwrap().reward_per_second, MAX_REWARD_PER_SECOND);
     }
 
-    // N3 companion: same boundary at init. Cheap off the existing
-    // InitFarmFixture, so added alongside rather than skipped.
+    // Companion: the same boundary at init.
     #[test]
     fn init_farm_accepts_rate_at_cap() {
         let owner = Pubkey::new_unique();
@@ -997,17 +1146,15 @@ mod tests {
         }
     }
 
-    // B-4: the exit-safety RED. A farm already poisoned by an uncapped rate
-    // (bypassing the new capped `init_farm`/`set_reward_per_second` — this
-    // simulates a farm that was poisoned before the fix shipped) permanently
-    // bricks `unstake` via `accrue`. `EmergencyUnstake` (tag 6) must still
-    // return principal without going through `accrue`.
+    // Exit safety: a farm poisoned by an uncapped rate (set up here by bypassing the
+    // capped `init_farm`/`set_reward_per_second`) permanently bricks `unstake` via
+    // `accrue`. `EmergencyUnstake` (tag 6) must still return principal without going
+    // through `accrue`.
     #[test]
     fn emergency_unstake_returns_principal_when_accrue_is_bricked() {
         let mut fx = farm_fixture(u64::MAX, 0, 0, 100, 100, 0, 0);
 
-        // Precondition: the brick is real on today's code — a normal unstake
-        // of the full position fails with Overflow.
+        // Precondition: a normal unstake of the full position fails with Overflow.
         set_clock(30_000_000);
         let unstake_err = fx.process(u64_data(3, 100)).unwrap_err();
         assert_eq!(unstake_err, FarmError::Overflow.into());
@@ -1015,10 +1162,8 @@ mod tests {
         assert_eq!(fx.farm_state().total_staked, 100);
         assert_eq!(fx.stake_state().amount, 100);
 
-        // Pre-fix, tag 6 didn't exist (InvalidInstruction, no exit at all);
-        // post-fix, EmergencyUnstake returns the full principal without
-        // touching accrue, so it still works on a farm the overflow above
-        // has permanently bricked.
+        // EmergencyUnstake returns the full principal without touching accrue, so it
+        // still works on a farm the overflow above has permanently bricked.
         set_clock(30_000_001);
         fx.process(vec![6]).unwrap();
 
@@ -1033,7 +1178,7 @@ mod tests {
         assert_eq!(farm.last_update_ts, 0);
     }
 
-    // B-5: re-entry after an emergency exit on a HEALTHY farm must not
+    // Re-entry after an emergency exit on a HEALTHY farm must not
     // resurrect forfeited pending reward. A staker has an unsettled 10_000
     // pending reward at the time of the emergency exit (forfeited by design —
     // emergency exit skips settlement); after re-staking the same amount,
@@ -1074,7 +1219,7 @@ mod tests {
         stake.pending(acc_reward_per_share).unwrap()
     }
 
-    // M1: `load_user_stake` binds the UserStake PDA to [farm, authority], so
+    // `load_user_stake` binds the UserStake PDA to [farm, authority], so
     // naming the victim as `authority` makes that derivation check pass on
     // its own — the signer check on `authority_ai` is the only thing
     // stopping an attacker from submitting tag 6 with the victim unsigned
@@ -1098,7 +1243,7 @@ mod tests {
         assert_eq!(fx.farm_state().total_staked, 100);
     }
 
-    // M2: `user_lp` is unvalidated by design (the exit is arithmetic-free),
+    // `user_lp` is unvalidated by design (the exit is arithmetic-free),
     // so the `lp_vault == farm.lp_vault` check is what stops the PDA-signed
     // transfer from being pointed at a vault other than the farm's real
     // custody.
@@ -1122,5 +1267,143 @@ mod tests {
         assert_eq!(stake.reward_debt, 5);
         assert_eq!(stake.reward_pending, 7);
         assert_eq!(fx.farm_state().total_staked, 100);
+    }
+
+    // ---- InitUserStake: grief-proof PDA
+    // allocation. The `(farm, authority)` UserStake address is public and
+    // precomputable, and bare `create_account` fails PERMANENTLY on a
+    // target that already holds lamports — so one donated lamport used to
+    // brick a user's stake forever. Same top-up/allocate/assign pattern the
+    // CPMM program uses; the target must be an EMPTY, system-owned account.
+
+    struct InitUserStakeFixture {
+        program_id: Pubkey,
+        farm: Acc,
+        authority: Acc,
+        user_stake: Acc,
+        payer: Acc,
+        system_program: Acc,
+    }
+
+    fn init_user_stake_fixture() -> InitUserStakeFixture {
+        let program_id = Pubkey::new_unique();
+        let farm_key = Pubkey::new_unique();
+        let authority_key = Pubkey::new_unique();
+        let (user_stake_key, _bump) =
+            Pubkey::find_program_address(&[farm_key.as_ref(), authority_key.as_ref()], &program_id);
+        InitUserStakeFixture {
+            program_id,
+            farm: Acc::new(farm_key, program_id, vec![0u8; FARM_LEN]),
+            authority: Acc::new(authority_key, Pubkey::default(), vec![]).readonly(),
+            user_stake: Acc::with_capacity(user_stake_key, solana_program::system_program::id(), USER_STAKE_LEN),
+            payer: Acc::new(Pubkey::new_unique(), solana_program::system_program::id(), vec![])
+                .signer()
+                .lamports(1_000_000_000),
+            system_program: Acc::new(solana_program::system_program::id(), Pubkey::default(), vec![]).readonly(),
+        }
+    }
+
+    impl InitUserStakeFixture {
+        fn process(&mut self) -> Result<(), ProgramError> {
+            set_clock(0);
+            INVOKING_PROGRAM.with(|p| p.set(self.program_id));
+            let program_id = self.program_id;
+            let accounts = accounts_of(vec![
+                &mut self.farm,
+                &mut self.authority,
+                &mut self.user_stake,
+                &mut self.payer,
+                &mut self.system_program,
+            ]);
+            Processor::process(&program_id, &accounts, &[1u8])
+        }
+        fn stake_state(&self) -> UserStake {
+            UserStake::unpack(self.user_stake.data()).unwrap()
+        }
+    }
+
+    /// Fresh target (0 lamports, no data, system-owned) initializes:
+    /// program-owned, rent-exempt, `is_initialized`, paid by the payer.
+    #[test]
+    fn init_user_stake_fresh_target_initializes() {
+        let mut fx = init_user_stake_fixture();
+        let rent_exempt = Rent::default().minimum_balance(USER_STAKE_LEN);
+        fx.process().unwrap();
+        assert_eq!(fx.user_stake.owner, fx.program_id);
+        assert_eq!(fx.user_stake.lamports, rent_exempt);
+        assert_eq!(fx.user_stake.data().len(), USER_STAKE_LEN);
+        assert!(fx.stake_state().is_initialized);
+        assert_eq!(fx.payer.lamports, 1_000_000_000 - rent_exempt);
+    }
+
+    /// A ONE-LAMPORT pre-funded UserStake PDA still initializes: the program tops the
+    /// rent up and allocates/assigns instead of `create_account`, which the system
+    /// program refuses for an account that already holds lamports.
+    #[test]
+    fn init_user_stake_prefunded_one_lamport_initializes() {
+        let mut fx = init_user_stake_fixture();
+        fx.user_stake.lamports = 1;
+        let rent_exempt = Rent::default().minimum_balance(USER_STAKE_LEN);
+        fx.process().unwrap();
+        assert_eq!(fx.user_stake.owner, fx.program_id);
+        assert_eq!(fx.user_stake.lamports, rent_exempt, "topped up to exactly rent-exempt");
+        assert!(fx.stake_state().is_initialized);
+        assert_eq!(fx.payer.lamports, 1_000_000_000 - (rent_exempt - 1), "payer paid the shortfall only");
+    }
+
+    /// An over-funded target (more than rent-exempt) is adopted as-is: no
+    /// top-up, no refund, initializes.
+    #[test]
+    fn init_user_stake_overfunded_target_initializes_without_topup() {
+        let mut fx = init_user_stake_fixture();
+        let rent_exempt = Rent::default().minimum_balance(USER_STAKE_LEN);
+        fx.user_stake.lamports = rent_exempt + 5;
+        fx.process().unwrap();
+        assert_eq!(fx.user_stake.lamports, rent_exempt + 5);
+        assert_eq!(fx.payer.lamports, 1_000_000_000);
+        assert!(fx.stake_state().is_initialized);
+    }
+
+    /// A target owned by some OTHER
+    /// program is refused by name, before any CPI.
+    #[test]
+    fn init_user_stake_rejects_foreign_owned_target() {
+        let mut fx = init_user_stake_fixture();
+        fx.user_stake.owner = Pubkey::new_unique();
+        let err = fx.process().unwrap_err();
+        assert_eq!(err, FarmError::IncompatibleTarget.into());
+        assert_eq!(fx.payer.lamports, 1_000_000_000, "nothing moved");
+    }
+
+    /// A system-owned target that already carries data is not "empty" and
+    /// is refused by name.
+    #[test]
+    fn init_user_stake_rejects_system_target_with_data() {
+        let mut fx = init_user_stake_fixture();
+        fx.user_stake = Acc::new(fx.user_stake.key, solana_program::system_program::id(), vec![0u8; 4]);
+        let err = fx.process().unwrap_err();
+        assert_eq!(err, FarmError::IncompatibleTarget.into());
+    }
+
+    /// An already-initialized stake (program-owned) stays
+    /// `AlreadyInitialized` — unchanged contract.
+    #[test]
+    fn init_user_stake_rejects_already_initialized() {
+        let mut fx = init_user_stake_fixture();
+        let mut data = vec![0u8; USER_STAKE_LEN];
+        UserStake { is_initialized: true, amount: 0, reward_debt: 0, reward_pending: 0 }.pack(&mut data);
+        fx.user_stake = Acc::new(fx.user_stake.key, fx.program_id, data);
+        let err = fx.process().unwrap_err();
+        assert_eq!(err, FarmError::AlreadyInitialized.into());
+    }
+
+    /// The PDA compare is untouched by the refactor: a wrong address is
+    /// still `AddressMismatch`.
+    #[test]
+    fn init_user_stake_rejects_wrong_pda() {
+        let mut fx = init_user_stake_fixture();
+        fx.user_stake = Acc::with_capacity(Pubkey::new_unique(), solana_program::system_program::id(), USER_STAKE_LEN);
+        let err = fx.process().unwrap_err();
+        assert_eq!(err, FarmError::AddressMismatch.into());
     }
 }

@@ -1,7 +1,6 @@
-#![allow(clippy::arithmetic_side_effects)]
 #![cfg_attr(not(test), deny(missing_docs))]
 
-//! An Uniswap-like program for the Solana blockchain.
+//! Rome DEX: a constant-product AMM (fork of spl-token-swap).
 
 pub mod config;
 pub mod constraints;
@@ -14,24 +13,31 @@ pub mod state;
 #[cfg(not(feature = "no-entrypoint"))]
 mod entrypoint;
 
-// Export current sdk types for downstream users building with a different sdk
-// version
-pub use solana_program;
-
-solana_program::declare_id!("Fv2LgkewH9114T6Gg99ERq8TxMVj2MGPRC73dJ4AKb1A");
+#[cfg(not(feature = "mainnet"))]
+solana_program::declare_id!("6uGAEN6UJgJUcDoUNHtGQoGwcSRSx4nEBtsYtfkhyaey");
+#[cfg(feature = "mainnet")]
+solana_program::declare_id!("396y8Z3JwZ24mJ14uzbsFNsLRvPd4SkG7kicRu3MkZFN");
 
 #[cfg(test)]
-mod overflow_canary {
-    /// Asserts the RELEASE profile has overflow-checks on. Host tests run in
-    /// debug, where checks are on by default, so this is vacuous under
-    /// `cargo test` and only meaningful under `cargo test --release` — which is
-    /// the profile `cargo build-sbf` uses for the deployed artefact.
+mod declared_id_tests {
+    #[cfg(not(feature = "mainnet"))]
     #[test]
-    fn release_profile_has_overflow_checks() {
-        let r = std::panic::catch_unwind(|| {
-            let x: u64 = std::hint::black_box(u64::MAX);
-            std::hint::black_box(x + 1)
-        });
-        assert!(r.is_err(), "u64::MAX + 1 wrapped silently: overflow-checks are OFF in this profile");
+    fn declared_id_is_the_devnet_dex() {
+        assert_eq!(crate::id().to_string(), "6uGAEN6UJgJUcDoUNHtGQoGwcSRSx4nEBtsYtfkhyaey");
+    }
+
+    #[cfg(feature = "mainnet")]
+    #[test]
+    fn declared_id_is_the_mainnet_dex() {
+        assert_eq!(crate::id().to_string(), "396y8Z3JwZ24mJ14uzbsFNsLRvPd4SkG7kicRu3MkZFN");
     }
 }
+
+#[cfg(test)]
+mod overflow_canary;
+
+// ---
+// Derived from spl-token-swap (Solana Program Library), Copyright Solana Labs,
+// licensed under the Apache License, Version 2.0 (see LICENSES/Apache-2.0.txt).
+// Modified by Rome Protocol. Rome's modifications are under the Rome Protocol
+// licence (see LICENSE); the upstream portions remain under Apache-2.0. See NOTICE.

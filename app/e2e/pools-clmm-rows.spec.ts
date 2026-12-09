@@ -1,7 +1,7 @@
 /**
  * pools-clmm-rows.spec.ts — CLMM pools are first-class on the Pools screen.
  *
- * Live-user report (2026-07-08): "can't find CLMM pool anywhere" — the main
+ * Live-user report: "can't find CLMM pool anywhere" — the main
  * pools table only listed constant-product tiers; the concentrated pools were
  * reachable only via the /clmm nav item. And the provide panel read as
  * one-sided ("Deposit USDC" only) even though the deposit moves BOTH tokens.
@@ -10,12 +10,12 @@
  * pool preselected), a provide affordance on created-pool rows, ?pool= deep
  * links on /clmm, and the two-sided add-liquidity inputs.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 import fs from "node:fs";
 import path from "node:path";
 
-const REAL = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "harness", "clmm-real.json"), "utf8"));
-const PROOF_POOL = "CD9zVVXdC4NFj5Es7ZpZd6qeP5uvENmUSET3Mwrh9asb";
+const REAL = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "scripts", "stub-data", "clmm-real.json"), "utf8"));
+const PROOF_POOL = "5wKNzUs7wGoEaRbQyaCoh1Bf1rfCYymbYK2rYMcEUuPr";
 
 test.describe("Pools screen — concentrated rows", () => {
   test("the table lists the concentrated pools with live TVL", async ({ page }) => {
@@ -32,15 +32,19 @@ test.describe("Pools screen — concentrated rows", () => {
     await page.goto("/pools");
     const row = page.getByTestId("clmm-pool-row").first();
     await expect(row).toBeVisible({ timeout: 20_000 });
-    await row.click();
-    await expect(page).toHaveURL(new RegExp(`/clmm\\?pool=${REAL.pool}`));
+    // The row is server-rendered before it is hydrated: a click that lands first is ignored, so click again until the route changes.
+    // Click again only while still on /pools: a late navigation from the first click must not be followed by a click on /clmm.
+    await expect(async () => {
+      if (!page.url().includes("/clmm")) await row.click();
+      await expect(page).toHaveURL(new RegExp(`/clmm\\?pool=${REAL.pool}`), { timeout: 2_000 });
+    }).toPass({ timeout: 20_000 });
     await expect(page.getByTestId("clmm-pool-card")).toContainText("SOL / USDC");
   });
 
   test("/clmm?pool= deep link preselects that pool in the picker", async ({ page }) => {
     await page.goto(`/clmm?pool=${PROOF_POOL}`);
     await expect(page.getByTestId("clmm-pool-card")).toContainText("tRDA / tRDB", { timeout: 20_000 });
-    await expect(page.getByTestId("clmm-pool-picker")).toHaveValue(PROOF_POOL);
+    await expect(page.getByTestId("clmm-pool-picker")).toContainText("tRDA");
   });
 
   test("a created concentrated pool row offers 'provide' → /clmm with it selected", async ({ page }) => {

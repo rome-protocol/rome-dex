@@ -1,0 +1,23 @@
+name = "formal"
+defaultTargets = ["RomeDexFees"]
+
+[[lean_lib]]
+name = "RomeDexFees"
+# Every file under RomeDexFees/: the model, the pinned statements (Challenge.lean), the proofs and the vector tool. No Rust is translated: the model is
+# written by hand and held to the Rust by the vectors and the SOURCE pins (see README.md). It needs nothing but Lean's own library.
+globs = ["RomeDexFees.+"]
+
+[[lean_lib]]
+name = "Challenge"
+# Challenge.lean: the pinned statements (RomeDexFees/Challenge.lean). `lake comparator` builds it on its own, before any proof, and judges Solution against
+# it (comparator.json).
+
+[[lean_lib]]
+name = "Solution"
+# Solution.lean: imports RomeDexFees/Proofs.lean. Built only inside the comparator's sandbox.
+
+[[lean_lib]]
+name = "Attack"
+# The samples the checker's test (tests/attacks.sh) requires it to reject. Never built by `lake build`, only by that test, inside the sandbox.
+srcDir = "tests/attacks"
+globs = ["Attack.+"]

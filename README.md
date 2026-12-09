@@ -7,7 +7,7 @@
 - **Atomic CPI access** — Solidity calls any Solana program directly (SPL Token, Meteora, …) inside one atomic transaction.
 - **App Sovereignty** — each app runs its own EVM chain with a custom gas token and captures its own fee revenue.
 
-A **dual-lane, unified-liquidity AMM**: one liquidity pool, traded and LP'd by **both Solana wallets (Phantom) and EVM wallets (MetaMask)** at full functional + near-CU parity — no bridge, no wrapped-asset fragmentation, one set of reserves. It is the first Rome-native protocol built on the **Rome Parity Pattern**.
+A **dual-lane, unified-liquidity AMM**: one liquidity pool, traded and LP'd by **both Solana wallets (Solflare) and EVM wallets (MetaMask)** at full functional + near-CU parity — no bridge, no wrapped-asset fragmentation, one set of reserves. It is the first Rome-native protocol built on the **Rome Parity Pattern**.
 
 This is a **product**, not a demo: self-sustaining on both lanes (LP fees accrue to both-lane LPs identically; the EVM lane's cross-VM cost is user-borne gas, never a Rome subsidy).
 
@@ -25,7 +25,7 @@ This is a **product**, not a demo: self-sustaining on both lanes (LP fees accrue
 | **Farms** | Stake an LP token, earn emissions (MasterChef-style) | `/farms` |
 | **Positions / Orders** | Your open positions; limit + DCA orders (keeper-filled) | `/positions` |
 
-Every one of these works from **both** a MetaMask (EVM) wallet and a Phantom (Solana) wallet, against the same on-chain pool.
+Every one of these works from **both** a MetaMask (EVM) wallet and a Solana wallet that signs Solana v1 transactions (Solflare 2.37 or later is the tested one), against the same on-chain pool.
 
 ---
 
@@ -36,7 +36,7 @@ Every one of these works from **both** a MetaMask (EVM) wallet and a Phantom (So
 The AMM core is a **native Solana program** (a fork of Solana Labs' [`spl-token-swap`](https://github.com/solana-labs/solana-program-library/tree/master/token-swap), Apache-2.0 — we keep the audited x·y=k math and add the parity layer on top). It is reached two ways:
 
 ```
-  Phantom (Solana wallet) ───────────────► native dex program ◄─────────── MetaMask (EVM wallet)
+  Solana wallet ──────────────────────► native dex program ◄─────────── MetaMask (EVM wallet)
       signs the Solana tx directly            (one pool, one         Rome CPI precompile 0xFF..08:
                                                set of reserves)       the EVM tx calls the program,
                                                                       Rome auto-signs the user's PDA
@@ -60,8 +60,7 @@ cluster       │  + all pool / position / farm STATE (created once per cluster)
                                      ▲ shared by every Rome chain on the cluster
                         ┌────────────┴────────────┐            MANY per cluster
                   Rome chain: Hadrian       Rome chain: <next>      (one set per chain)
-                  rome-evm RPTWwELX…        rome-evm <its own>
-                  2 EVM routers             2 EVM routers
+                  its own rome-evm program  its own rome-evm program
                   + ERC-20 wrappers         + ERC-20 wrappers
                   + your gas / PDA          + your gas / PDA
                                      │
@@ -72,14 +71,14 @@ cluster       │  + all pool / position / farm STATE (created once per cluster)
 ```
 
 - **Native programs + pools are cluster-level.** Deploy once per Solana cluster; **every Rome chain on that cluster shares the same programs and the same pools** (pool addresses are Solana pubkeys). Every Rome chain on the Solana Devnet cluster, Hadrian included, uses that cluster's programs, so **they share one liquidity layer** — swaps on any of them hit the same reserves.
-- **The EVM half is per Rome chain.** Each Rome chain is its own EVM address space with its **own** rome-evm program, so it gets its own `RomeDexRouter` + `RomeClmmRouter` (leg-count optimizers for the built-in tier swaps), its own ERC-20 token wrappers, and your gas balance + `external_auth` PDA are per-chain.
+- **The EVM half is per Rome chain.** Each Rome chain is its own EVM address space with its **own** rome-evm program, so it gets its own ERC-20 token wrappers, and your gas balance + `external_auth` PDA are per-chain.
 - **The frontend is chain-config-driven.** One image reads a mounted `chains.yaml` (env `CHAINS_CONFIG_FILE`); the header chain switcher and every server route resolve the active chain per request (`?chain=<chainId>`). Adding a chain is a config edit, not a rebuild.
 
 > **Pools are shared per Solana cluster.** A pool's address is a deterministic PDA of `(tokenA, tokenB, feeBps)`, so a given pair + fee is one pool across every Rome chain on the cluster. An existing pair is already tradeable from any chain — reach it via the main swap card or **"Find a pool"** on `/pools`; re-creating it is a no-op. Only a *genuinely new* token pair creates a new pool. (See "Creating a pool" below.)
 
-### Routers vs direct-CPI
+### Direct CPI
 
-The two EVM routers (`RomeDexRouter`, `RomeClmmRouter`) fold a built-in-tier swap into fewer atomic Solana legs. They are an optimization, **not** a requirement: pools you create trade **direct-CPI** (no router), and CLMM liquidity ops are always direct-CPI (a position PDA's owner must sign, and a contract only auto-signs its *own* PDA). A new chain lights up the Solana lane on day zero (shared pools); deploying its routers lights up the router-folded EVM tier swaps.
+Every swap and liquidity operation on the EVM lane is a **direct CPI** from the user's own account: the Rome precompile signs the caller's `external_auth` PDA, so no router contract sits between the user and the program. A new chain lights up both lanes on day zero (shared pools). `contracts/` keeps the historical `RomeClmmRouter` source and the golden instruction vectors that the Rust tests and the app tests share.
 
 ### Repository layout
 
@@ -88,10 +87,9 @@ program/   Solana AMM core (forked spl-token-swap → authority-agnostic + exact
 clmm/      purpose-built concentrated-liquidity program (positions are PDAs, not NFTs)
 farm/      MasterChef-style liquidity-mining program
 orders/    limit + DCA orders (keeper-filled)
-contracts/ EVM routers (RomeDexRouter, RomeClmmRouter) — Foundry
+contracts/ golden instruction vectors + the historical CLMM router (Foundry)
 sdk/       dual-lane SDK + exact off-chain quote mirrors (quote.mjs / clmm-quote.mjs)
-harness/   reusable dual-lane test harness — node:test suites, both lanes, live chain
-app/       the Next.js dApp (:3200) — multi-chain, dual-wallet
+app/       the Next.js dApp (:3200) — multi-chain, dual-wallet, with its indexer and keeper
 ```
 
 ---
@@ -101,7 +99,7 @@ app/       the Next.js dApp (:3200) — multi-chain, dual-wallet
 Open [`dex.devnet.romeprotocol.xyz`](https://dex.devnet.romeprotocol.xyz) (or run locally, below).
 
 1. **Pick a chain.** The header shows a chain switcher when more than one chain is configured. Your selection persists locally; server-side quotes and on-chain calls follow it.
-2. **Connect a wallet.** Two independent pills — **EVM** (MetaMask / Coinbase / any EIP-6963 wallet; you pick which if several are installed) and **SOL** (Phantom). Connect either or both. Click a connected pill (or its **✕**) to disconnect. You need gas on the active chain for the lane you use.
+2. **Connect a wallet.** Two independent pills — **EVM** (MetaMask / Coinbase / any EIP-6963 wallet; you pick which if several are installed) and **SOL** (Solflare, or any wallet that signs Solana v1 transactions). Connect either or both. Click a connected pill (or its **✕**) to disconnect. You need gas on the active chain for the lane you use.
 3. **Swap** (`/`): pick tokens + amount, review the live quote + price impact (exact-in or exact-out), execute on whichever lane your wallet is.
 4. **Provide liquidity** (`/pools`): open a pool row → add/withdraw. LP tokens are dual-lane (SPL = ERC-20).
 5. **Create a pool** (`/pools` → *+ Create pool*): choose **Simple** (constant-product) or **Concentrated** (CLMM), pick the two tokens (or paste any mint — decimals are read on-chain), set the initial price/seed + fee tier, and submit on either lane. It appears under *"Pools you created"* (a device-local list — created pools aren't globally scannable). Pools are cluster-shared, so if the pair+fee already exists, use *"Find a pool"* instead of creating.
@@ -119,20 +117,11 @@ Open [`dex.devnet.romeprotocol.xyz`](https://dex.devnet.romeprotocol.xyz) (or ru
 # Solana programs (native)
 cd program && cargo build-sbf && cargo test --lib     # AMM core (+ clmm/ farm/ orders/ likewise)
 
-# Dual-lane on-chain harness (live chain, sequential — shares live pools + one EOA nonce)
-cd harness && npm i
-HADRIAN_PRIVATE_KEY=<your-funded-devnet-key> \
-  npm test            # or: npm run test:fresh  (brand-new-wallet acceptance)
-
 # The dApp
 cd app && npm i && npm run dev                          # :3200  (reads app/chains.yaml)
 ```
 
-The default harness target is Hadrian (`EVM_RPC` overridable). **Quote source of truth:** `sdk/quote.mjs` / `sdk/clmm-quote.mjs` are byte-faithful mirrors of the on-chain math, guarded against realized on-chain amounts; the `app/lib/*quote*.ts` TS mirrors must track them.
-
-## Deploy
-
-The AMM programs, EVM routers, and frontend deploy via the standard Rome flow. The frontend is chain-config-driven — adding a chain to the switcher is a `chains.yaml` edit, not a rebuild — and live contract addresses resolve from [`@rome-protocol/registry`](https://github.com/rome-protocol/rome-registry).
+**Quote source of truth:** `sdk/quote.mjs` / `sdk/clmm-quote.mjs` are byte-faithful mirrors of the on-chain math, kept in step with the on-chain math; the `app/lib/*quote*.ts` TS mirrors must track them.
 
 ## Provenance
 
