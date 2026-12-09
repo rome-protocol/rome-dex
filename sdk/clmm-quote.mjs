@@ -17,7 +17,8 @@ export const MAX_SQRT_PRICE = 79226673515399013880257568879n;
 const Q64 = 1n << 64n;
 const FEE_DENOM = 1_000_000n;
 
-// SQRT_RATIOS[i] = round(sqrt(1.0001)^(2^i) · 2^64) — exact copy of the
+// SQRT_RATIOS[0] = floor(sqrt(1.0001) · 2^64); each next entry is the one before it squared, divided by
+// 2^64 and rounded down (a chain of rounded-down squarings, not round(sqrt(1.0001)^(2^i) · 2^64)) — exact copy of the
 // audited constants.
 const SQRT_RATIOS = [
   18447666387855959850n, 18448588748116922569n, 18450433606991734259n,

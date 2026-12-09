@@ -54,3 +54,44 @@ fn pre_trading_fee_amount_funds_min_one_fees() {
         Some(0)
     );
 }
+
+/// `validate_fraction` accepts 0/0 and any numerator below its denominator, and refuses everything else, an n/0 included.
+#[test]
+fn validate_fraction_accepts_only_disabled_or_below_one() {
+    let ok = [(0, 0), (0, 1), (1, 2), (1, 10000), (25, 10000), (u64::MAX - 1, u64::MAX), (0, u64::MAX)];
+    for (n, d) in ok {
+        assert_eq!(validate_fraction(n, d), Ok(()), "{n}/{d}");
+    }
+    let refused = [(1, 0), (u64::MAX, 0), (1, 1), (2, 1), (5, 3), (u64::MAX, u64::MAX)];
+    for (n, d) in refused {
+        assert_eq!(validate_fraction(n, d), Err(SwapError::InvalidFee), "{n}/{d}");
+    }
+}
+
+/// `Fees::validate` checks each of the four fractions: one bad fraction, in any slot, refuses the fees.
+#[test]
+fn validate_checks_every_fraction() {
+    let good = Fees::default();
+    assert_eq!(good.validate(), Ok(()));
+    for (_, tier) in crate::constraints::CURATED_FEE_TIERS {
+        assert_eq!(tier.validate(), Ok(()));
+    }
+    for (n, d) in [(1, 0), (1, 1), (2, 1)] {
+        let mut f = good.clone();
+        f.trade_fee_numerator = n;
+        f.trade_fee_denominator = d;
+        assert_eq!(f.validate(), Err(SwapError::InvalidFee), "trade {n}/{d}");
+        let mut f = good.clone();
+        f.owner_trade_fee_numerator = n;
+        f.owner_trade_fee_denominator = d;
+        assert_eq!(f.validate(), Err(SwapError::InvalidFee), "owner trade {n}/{d}");
+        let mut f = good.clone();
+        f.owner_withdraw_fee_numerator = n;
+        f.owner_withdraw_fee_denominator = d;
+        assert_eq!(f.validate(), Err(SwapError::InvalidFee), "owner withdraw {n}/{d}");
+        let mut f = good.clone();
+        f.host_fee_numerator = n;
+        f.host_fee_denominator = d;
+        assert_eq!(f.validate(), Err(SwapError::InvalidFee), "host {n}/{d}");
+    }
+}

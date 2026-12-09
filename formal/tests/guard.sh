@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The test of formal/guard.sh and of its place in formal/check.sh: each way to steer the verdict of `lake comparator` through a file Lake reads that is not
-# pinned, or to change the modelled Rust without the model, must be refused before the first Lake call, by `formal/guard.sh` and by both parts of `formal/check.sh`.
+# pinned, or to change the modelled Rust without the model, must be refused before the first Lake call, by `formal/guard.sh` and by every part of `formal/check.sh`.
 # The ways (the fixtures are in tests/attacks/repo/):
 #   LakefileLean    a tracked formal/lakefile.lean, which Lake reads in place of the pinned lakefile.toml (and runs, so a `#eval` in it runs on the CI
 #                   machine), here pointing `lean_lib Challenge` at a Shadow/ directory of statements stated as `True`
@@ -11,11 +11,11 @@
 #   StrayModule     a tracked .lean module that formal/FILES does not list
 #   MissingFile     a file formal/FILES lists that git does not track
 #   SourceNamesAnotherPath  a SOURCE file that names a copy of a modelled file
-#   ModelledRustChanged     each of the five modelled Rust files changed without SOURCE: refused as a changed source, before anything is fetched
-#   VectorsChanged  the vector file changed without PINS
+#   ModelledRustChanged     each of the ten modelled Rust files changed without SOURCE: refused as a changed source, before anything is fetched
+#   VectorsChanged  each of the two vector files changed without PINS
 #   TrustedChanged each file formal/TRUSTED lists, changed without TRUSTED: refused as a changed trusted file, before anything is fetched
 # Each runs on a throwaway repository of the tracked files, with a `curl` that fails at once, so a check.sh that went on after the guard would
-# fail the test at the fetch. Needs only bash, git and tar: no Lean, no network. Run by `formal/check.sh proof`.
+# fail the test at the fetch. Needs only bash, git and tar: no Lean, no network. Run by `formal/check.sh proof-fees`.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$ROOT"
@@ -26,8 +26,8 @@ printf '#!/bin/sh\necho "curl was called: formal/check.sh went on past the guard
 chmod +x "$scratch/bin/curl"
 failed=0
 bad() { echo "FAIL: $*" >&2; failed=$((failed + 1)); }
-RUST="program/src/curve/fees.rs program/src/curve/constant_product.rs program/src/curve/base.rs program/src/curve/calculator.rs program/src/processor.rs"
-VECTORS=contracts/test/vectors/lean-fees.json
+RUST="program/src/curve/fees.rs program/src/curve/constant_product.rs program/src/curve/base.rs program/src/curve/calculator.rs program/src/processor.rs clmm/src/curve/mod.rs clmm/src/curve/tick_math.rs clmm/src/curve/liquidity_math.rs clmm/src/curve/swap_math.rs clmm/src/curve/fee_math.rs"
+VECTORS="contracts/test/vectors/lean-fees.json contracts/test/vectors/lean-clmm.json"
 
 fresh() { # a throwaway repository: the tracked files of formal/ and the files SOURCE and PINS name, nothing else
   rm -rf "$scratch/repo" "$scratch/tools"; mkdir "$scratch/repo"
@@ -39,17 +39,17 @@ fresh() { # a throwaway repository: the tracked files of formal/ and the files S
 # run CMD...: runs a command in the throwaway repository, prints its output to $scratch/out, returns its exit code
 # FORMAL_CLEAN is unset: a developer who runs check.sh with it set would otherwise have the throwaway repository cleaned, and the test would not see the refusal
 run() { (cd "$scratch/repo" && env -u FORMAL_CLEAN PATH="$scratch/bin:$PATH" FORMAL_TOOLS="$scratch/tools" "$@") > "$scratch/out" 2>&1; }
-# check_parts NAME REASON: check.sh proof and vectors must each exit 1 and say REASON, before anything is fetched
+# check_parts NAME REASON: check.sh proof-fees, proof-clmm and vectors must each exit 1 and say REASON, before anything is fetched
 check_parts() {
   local name=$1 want=$2 rc part
-  for part in proof vectors; do
+  for part in proof-fees proof-clmm vectors; do
     rc=0; run formal/check.sh "$part" || rc=$?
     if [ "$rc" = 1 ] && grep -qF "$want" "$scratch/out" && [ ! -e "$scratch/tools" ]; then :; else
       bad "$name: check.sh $part: exit $rc, and the output does not say \"$want\" before anything is fetched: $(tail -n 3 "$scratch/out")"
     fi
   done
 }
-# refused NAME TRACKED REASON: guard.sh clean, check.sh proof and check.sh vectors must each exit 1 and say REASON, and guard.sh tracked must refuse too when
+# refused NAME TRACKED REASON: guard.sh clean, check.sh proof-fees, proof-clmm and vectors must each exit 1 and say REASON, and guard.sh tracked must refuse too when
 # TRACKED is yes (what git tracks is wrong), and accept when it is no (only what is present is wrong)
 refused() {
   local name=$1 tracked=$2 want=$3 rc before=$failed
@@ -120,20 +120,27 @@ fresh
 sed 's#program/src/curve/fees\.rs#program/src/curve/fees_modelled.rs#' formal/RomeDexFees/SOURCE > "$scratch/repo/formal/RomeDexFees/SOURCE"
 refused SourceNamesAnotherPath yes "formal/RomeDexFees/SOURCE must name"
 
+fresh
+sed 's#clmm/src/curve/tick_math\.rs#clmm/src/curve/tick_math_modelled.rs#' formal/RomeDexClmm/SOURCE > "$scratch/repo/formal/RomeDexClmm/SOURCE"
+refused ClmmSourceNamesAnotherPath yes "formal/RomeDexClmm/SOURCE must name"
+
 for f in $RUST; do
   fresh
   printf '\n' >> "$scratch/repo/$f"
   refused_by_check "ModelledRustChanged $f" "a modelled Rust file changed"
 done
 
-fresh
-printf '\n' >> "$scratch/repo/$VECTORS"
-refused_by_check VectorsChanged "is not the file formal/PINS pins"
+for f in $VECTORS; do
+  fresh
+  printf '\n' >> "$scratch/repo/$f"
+  refused_by_check "VectorsChanged $f" "is not the file formal/PINS pins"
+done
 
 # Every file TRUSTED lists must be one of the throwaway's, and a change to it must be refused as a changed trusted file.
 trusted_files=$(sed 's/^[0-9a-f]*  //' formal/TRUSTED)
 for f in formal/check.sh formal/guard.sh formal/tests/guard.sh formal/tests/attacks.sh formal/TOOLS formal/lakefile.toml formal/comparator.json formal/Challenge.lean \
-  formal/RomeDexFees/Spec.lean formal/RomeDexFees/Challenge.lean formal/FILES; do
+  formal/RomeDexFees/Spec.lean formal/RomeDexFees/Challenge.lean formal/FILES formal/comparator-clmm.json formal/ChallengeClmm.lean formal/SolutionClmm.lean \
+  formal/RomeDexClmm/Spec.lean formal/RomeDexClmm/Challenge.lean; do
   grep -qxF "$f" <<< "$trusted_files" || bad "TrustedChanged: formal/TRUSTED does not list $f"
 done
 for f in $trusted_files; do

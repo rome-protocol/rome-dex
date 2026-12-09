@@ -217,9 +217,28 @@ def lpRandomRows (n : Nat) : Gen (List String) := do
       rowLpOwned (va % (U64_MAX + 1)) (pa % (U64_MAX + 1))]
   pure out
 
+/-- `Fees::validate` on four fractions (trade, owner trade, owner withdraw, host), each a numerator and a denominator. -/
+def rowValidate (a b c d : Nat × Nat) : String :=
+  row (["fees_validate", str a.1, str a.2, str b.1, str b.2, str c.1, str c.2, str d.1, str d.2,
+    toString (Fees.validate ⟨a.1, a.2, b.1, b.2, c.1, c.2, d.1, d.2⟩)])
+
+/-- The fractions `validate_fraction` is judged on: disabled (0/0), 0/d, n/0 with n above 0, n equal to d, n above d, n below d, the u64 edges. -/
+def validateFractions : List (Nat × Nat) :=
+  [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (2, 1), (5, 3), (25, 10000), (U64_MAX, 0), (U64_MAX, U64_MAX), (U64_MAX - 1, U64_MAX), (0, U64_MAX)]
+
+/-- `Fees::validate`: every fraction alone in each of the four slots (the others disabled), every pair in the trade and owner slots, and
+    every fee configuration of the other rows. Appended after all other rows, so the rows above keep their place. -/
+def validateRows : List String :=
+  let z : Nat × Nat := (0, 0)
+  let single := validateFractions.flatMap fun f => [rowValidate f z z z, rowValidate z f z z, rowValidate z z f z, rowValidate z z z f]
+  let pairs := validateFractions.flatMap fun f => validateFractions.map fun g => rowValidate f g z z
+  let configs := allFees.map fun c => rowValidate (c.1, c.2.1) (c.2.2.1, c.2.2.2) z z
+  single ++ pairs ++ configs
+
 def file : String :=
   let rows := edgeRows ++ Id.run ((randomRows 500).run' 0x524F4D4544455846) ++ lpEdgeRows ++ Id.run ((lpRandomRows 300).run' 0x4C504D41544831)
-  "{\"about\":\"rome-dex formal/RomeDexFees/Vectors.lean: rows [op, args, result]. calculate_fee [amount, num, den]; checked_ceil_div [a, b] -> none | some quotient divisor; pre_trading_fee_amount [tradeNum, tradeDen, ownerNum, ownerDen, post]; swap_to_exact_out [out, src, dst] -> none | some input; swap [fees(4), in, src, dst] and swap_for_exact_out [fees(4), out, src, dst] -> none | some newSrc newDst srcSwapped dstSwapped tradeFee ownerFee; pool_tokens_to_trading_tokens [poolTokens, supply, a, b, floor|ceiling] -> none | some a b; lp_owned [vault, counter] -> none | some x; effective_lp_supply [minted] -> some v; deposit_all and withdraw_all [poolTokens, minted, vaultA, vaultB, counterA, counterB] -> none | some a b\",\"cases\":[\n"
+    ++ validateRows
+  "{\"about\":\"rome-dex formal/RomeDexFees/Vectors.lean: rows [op, args, result]. calculate_fee [amount, num, den]; checked_ceil_div [a, b] -> none | some quotient divisor; pre_trading_fee_amount [tradeNum, tradeDen, ownerNum, ownerDen, post]; swap_to_exact_out [out, src, dst] -> none | some input; swap [fees(4), in, src, dst] and swap_for_exact_out [fees(4), out, src, dst] -> none | some newSrc newDst srcSwapped dstSwapped tradeFee ownerFee; pool_tokens_to_trading_tokens [poolTokens, supply, a, b, floor|ceiling] -> none | some a b; lp_owned [vault, counter] -> none | some x; effective_lp_supply [minted] -> some v; deposit_all and withdraw_all [poolTokens, minted, vaultA, vaultB, counterA, counterB] -> none | some a b; fees_validate [tradeNum, tradeDen, ownerTradeNum, ownerTradeDen, withdrawNum, withdrawDen, hostNum, hostDen] -> true | false\",\"cases\":[\n"
     ++ ",\n".intercalate rows ++ "\n]}\n"
 
 end RomeDexFees.Vectors

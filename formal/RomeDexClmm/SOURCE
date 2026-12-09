@@ -1,0 +1,5 @@
+c8447878f14df66cb67770495300074f8164cdc43ec974923cdb17c9ea2ef7e9  clmm/src/curve/fee_math.rs
+f6cd108d1558cfd60c4d451a74cbc8c4716902af70650a20c6121e8961ee53f7  clmm/src/curve/liquidity_math.rs
+954c82cbb1ab2a49fe39fc6607142ad8932d99c93110865499ac7db368330051  clmm/src/curve/mod.rs
+5bf83bf398d5fc9c666418aecfa42e3953559865d01ba2dbddf88621680a57f9  clmm/src/curve/swap_math.rs
+12c7953427a4dfadca4debb17b8a7e3fc10a23b4ee86ae0b18f4a64932132d3c  clmm/src/curve/tick_math.rs

@@ -1,0 +1,132 @@
+{
+ "about": "CLMM swap instructions as the app's EVM lane sends them (lib/clmmPoolTrade.ts tradeClmmMyPool, decoded from the CPI precompile calldata). The router contract test replays the router against each row.",
+ "count": 8,
+ "rows": [
+  {
+   "pool": "0xc2492bfab9ba38335c046608a1a7528b75b8a1e2f8824f6268eb0dfb36ce2f04",
+   "vault0": "0x3b9d97f86e735d7ebfeacb807736a71adeea8b9f304bd9557141afeea0b69462",
+   "vault1": "0xbfd4b40d5d7e818d4f7636a007366c052a9eff0bb4727a3ee0fd26f67610a9d5",
+   "mint0": "0x069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001",
+   "mint1": "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7",
+   "zeroForOne": true,
+   "amountIn": "1000",
+   "minOut": "1",
+   "sqrtPriceLimit": "0",
+   "tickArrays": [
+    "0xddbab9259791c73f746abbece356a64b5fde56722b08b3b1b225ac2a25dd5d47",
+    "0x5b8e442ad2cc7aff0ccecd9865311d68d6c12f0adb4808fd3848a396932cad82"
+   ],
+   "data": "0x0701e803000000000000010000000000000000000000000000000000000000000000"
+  },
+  {
+   "pool": "0xc2492bfab9ba38335c046608a1a7528b75b8a1e2f8824f6268eb0dfb36ce2f04",
+   "vault0": "0x3b9d97f86e735d7ebfeacb807736a71adeea8b9f304bd9557141afeea0b69462",
+   "vault1": "0xbfd4b40d5d7e818d4f7636a007366c052a9eff0bb4727a3ee0fd26f67610a9d5",
+   "mint0": "0x069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001",
+   "mint1": "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7",
+   "zeroForOne": false,
+   "amountIn": "1000",
+   "minOut": "1",
+   "sqrtPriceLimit": "0",
+   "tickArrays": [
+    "0xddbab9259791c73f746abbece356a64b5fde56722b08b3b1b225ac2a25dd5d47"
+   ],
+   "data": "0x0700e803000000000000010000000000000000000000000000000000000000000000"
+  },
+  {
+   "pool": "0xc2492bfab9ba38335c046608a1a7528b75b8a1e2f8824f6268eb0dfb36ce2f04",
+   "vault0": "0x3b9d97f86e735d7ebfeacb807736a71adeea8b9f304bd9557141afeea0b69462",
+   "vault1": "0xbfd4b40d5d7e818d4f7636a007366c052a9eff0bb4727a3ee0fd26f67610a9d5",
+   "mint0": "0x069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001",
+   "mint1": "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7",
+   "zeroForOne": true,
+   "amountIn": "123456789",
+   "minOut": "12345",
+   "sqrtPriceLimit": "0",
+   "tickArrays": [
+    "0xddbab9259791c73f746abbece356a64b5fde56722b08b3b1b225ac2a25dd5d47",
+    "0x5b8e442ad2cc7aff0ccecd9865311d68d6c12f0adb4808fd3848a396932cad82"
+   ],
+   "data": "0x070115cd5b0700000000393000000000000000000000000000000000000000000000"
+  },
+  {
+   "pool": "0xc2492bfab9ba38335c046608a1a7528b75b8a1e2f8824f6268eb0dfb36ce2f04",
+   "vault0": "0x3b9d97f86e735d7ebfeacb807736a71adeea8b9f304bd9557141afeea0b69462",
+   "vault1": "0xbfd4b40d5d7e818d4f7636a007366c052a9eff0bb4727a3ee0fd26f67610a9d5",
+   "mint0": "0x069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001",
+   "mint1": "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7",
+   "zeroForOne": false,
+   "amountIn": "123456789",
+   "minOut": "12345",
+   "sqrtPriceLimit": "0",
+   "tickArrays": [
+    "0xddbab9259791c73f746abbece356a64b5fde56722b08b3b1b225ac2a25dd5d47"
+   ],
+   "data": "0x070015cd5b0700000000393000000000000000000000000000000000000000000000"
+  },
+  {
+   "pool": "0xc2492bfab9ba38335c046608a1a7528b75b8a1e2f8824f6268eb0dfb36ce2f04",
+   "vault0": "0x3b9d97f86e735d7ebfeacb807736a71adeea8b9f304bd9557141afeea0b69462",
+   "vault1": "0xbfd4b40d5d7e818d4f7636a007366c052a9eff0bb4727a3ee0fd26f67610a9d5",
+   "mint0": "0x069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001",
+   "mint1": "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7",
+   "zeroForOne": true,
+   "amountIn": "1000000000000",
+   "minOut": "1",
+   "sqrtPriceLimit": "0",
+   "tickArrays": [
+    "0xddbab9259791c73f746abbece356a64b5fde56722b08b3b1b225ac2a25dd5d47",
+    "0x5b8e442ad2cc7aff0ccecd9865311d68d6c12f0adb4808fd3848a396932cad82"
+   ],
+   "data": "0x07010010a5d4e8000000010000000000000000000000000000000000000000000000"
+  },
+  {
+   "pool": "0xc2492bfab9ba38335c046608a1a7528b75b8a1e2f8824f6268eb0dfb36ce2f04",
+   "vault0": "0x3b9d97f86e735d7ebfeacb807736a71adeea8b9f304bd9557141afeea0b69462",
+   "vault1": "0xbfd4b40d5d7e818d4f7636a007366c052a9eff0bb4727a3ee0fd26f67610a9d5",
+   "mint0": "0x069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001",
+   "mint1": "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7",
+   "zeroForOne": false,
+   "amountIn": "1000000000000",
+   "minOut": "1",
+   "sqrtPriceLimit": "0",
+   "tickArrays": [
+    "0xddbab9259791c73f746abbece356a64b5fde56722b08b3b1b225ac2a25dd5d47"
+   ],
+   "data": "0x07000010a5d4e8000000010000000000000000000000000000000000000000000000"
+  },
+  {
+   "pool": "0xc2492bfab9ba38335c046608a1a7528b75b8a1e2f8824f6268eb0dfb36ce2f04",
+   "vault0": "0x3b9d97f86e735d7ebfeacb807736a71adeea8b9f304bd9557141afeea0b69462",
+   "vault1": "0xbfd4b40d5d7e818d4f7636a007366c052a9eff0bb4727a3ee0fd26f67610a9d5",
+   "mint0": "0x069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001",
+   "mint1": "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7",
+   "zeroForOne": true,
+   "amountIn": "1000000000000000",
+   "minOut": "1",
+   "sqrtPriceLimit": "0",
+   "tickArrays": [
+    "0xddbab9259791c73f746abbece356a64b5fde56722b08b3b1b225ac2a25dd5d47",
+    "0x5b8e442ad2cc7aff0ccecd9865311d68d6c12f0adb4808fd3848a396932cad82",
+    "0x3d6ac4ddb647df4d0faee56ba91e862343083ab486a50cc0127ee4bae02ea3c4"
+   ],
+   "data": "0x07010080c6a47e8d0300010000000000000000000000000000000000000000000000"
+  },
+  {
+   "pool": "0xc2492bfab9ba38335c046608a1a7528b75b8a1e2f8824f6268eb0dfb36ce2f04",
+   "vault0": "0x3b9d97f86e735d7ebfeacb807736a71adeea8b9f304bd9557141afeea0b69462",
+   "vault1": "0xbfd4b40d5d7e818d4f7636a007366c052a9eff0bb4727a3ee0fd26f67610a9d5",
+   "mint0": "0x069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001",
+   "mint1": "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7",
+   "zeroForOne": false,
+   "amountIn": "1000000000000000",
+   "minOut": "1",
+   "sqrtPriceLimit": "0",
+   "tickArrays": [
+    "0xddbab9259791c73f746abbece356a64b5fde56722b08b3b1b225ac2a25dd5d47",
+    "0x15033f9399d7190ce5bae8fddfad68075ae5e310523e6872ab9f6e76e353fc0e"
+   ],
+   "data": "0x07000080c6a47e8d0300010000000000000000000000000000000000000000000000"
+  }
+ ]
+}

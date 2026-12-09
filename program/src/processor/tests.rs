@@ -7321,6 +7321,71 @@ fn test_withdraw_drained_side_succeeds() {
     assert_eq!(vault_a.base.amount, 1_000_000);
 }
 
+/// Freezes a token account by state surgery: the token program refuses every transfer into or out of it, a transfer of 0 included.
+fn freeze_token_account(account: &mut SolanaAccount) {
+    let mut t = Account::unpack_from_slice(&account.data[..Account::LEN]).unwrap();
+    t.state = AccountState::Frozen;
+    t.pack_into_slice(&mut account.data[..Account::LEN]);
+}
+
+/// A withdrawal pays no transfer on a side whose LP-owned reserve is 0: the destination of that side may be one that refuses any
+/// transfer (a frozen account), and the other side is still paid. A zero-amount transfer on the drained side would fail here
+/// (`token_a_amount > 0` guard of `process_withdraw_all_token_types`).
+fn drained_side_withdraw_to_frozen_destination(drained_is_a: bool) {
+    let (mut accounts, _user_key) = rb_fixture(1_000_000, 2_000_000);
+    {
+        let mut data = accounts.swap_account.data.clone();
+        let mut v2 = SwapV2::unpack_from_slice(&data[1..]).unwrap();
+        if drained_is_a {
+            v2.protocol_fees_a = 1_000_000; // == vault A's entire balance
+        } else {
+            v2.protocol_fees_b = 2_000_000; // == vault B's entire balance
+        }
+        v2.pack_into_slice(&mut data[1..]);
+        accounts.swap_account.data = data;
+    }
+    let withdrawer_key = Pubkey::new_unique();
+    let pool_supply = lp_supply(&accounts);
+    let (token_a_key, mut token_a_account, token_b_key, mut token_b_account, pool_key, mut pool_account) =
+        accounts.setup_token_accounts(&Pubkey::new_unique(), &withdrawer_key, 0, 0, pool_supply);
+    if drained_is_a {
+        freeze_token_account(&mut token_a_account);
+    } else {
+        freeze_token_account(&mut token_b_account);
+    }
+    accounts
+        .withdraw_all_token_types(
+            &withdrawer_key,
+            &pool_key,
+            &mut pool_account,
+            &token_a_key,
+            &mut token_a_account,
+            &token_b_key,
+            &mut token_b_account,
+            pool_supply,
+            0,
+            0,
+        )
+        .unwrap();
+    let (paid_drained, paid_other) = if drained_is_a {
+        (token_amount(&token_a_account), token_amount(&token_b_account))
+    } else {
+        (token_amount(&token_b_account), token_amount(&token_a_account))
+    };
+    assert_eq!(paid_drained, 0);
+    assert!(paid_other > 0);
+}
+
+#[test]
+fn test_withdraw_drained_side_a_needs_no_transfer_to_a_frozen_destination() {
+    drained_side_withdraw_to_frozen_destination(true);
+}
+
+#[test]
+fn test_withdraw_drained_side_b_needs_no_transfer_to_a_frozen_destination() {
+    drained_side_withdraw_to_frozen_destination(false);
+}
+
 /// B-side orientation: mirrors
 /// `test_withdraw_drained_side_succeeds` with the drained side flipped
 /// to B, pinning the B-side zero-guard independently of the A-side one (a mutant on one
@@ -13108,10 +13173,15 @@ fn test_spl_token_2022_builders_refuse_a_foreign_program_id() {
 // ── Vectors made by the Lean model of LP mint and burn (formal/RomeDexFees) ───────────────────────────
 //
 // The rows of `contracts/test/vectors/lean-fees.json` for `lp_owned`, `effective_lp_supply`, `deposit_all` and `withdraw_all`
-// (the others are replayed by `curve::base::test::lean_vectors`). `lp_owned` and `effective_lp_supply` run the real functions. The
-// handlers' arithmetic runs the real pieces in the handlers' order: the LP-owned reserves, the effective supply, the curve with the
-// handler's rounding, the `u64` conversion and the zero checks. The account handling, the slippage bounds and the transfer-fee
-// gross-up are outside the model.
+// (the others are replayed by `curve::base::test::lean_vectors`). `lp_owned` and `effective_lp_supply` run the real functions.
+// `deposit_all` and `withdraw_all` run the REAL handlers, `process_deposit_all_token_types` and `process_withdraw_all_token_types`,
+// through the same instruction path as every other test of this file (`SwapAccountInfo::{deposit,withdraw}_all_token_types`): the
+// pool's vaults, protocol-fee counters and LP supply are set to the row's values, the handler runs with no slippage bound
+// (maximum `u64::MAX`, minimum 0, no transfer fee), and what the vaults took in or paid out is compared with the model's amounts.
+// A row the model refuses must be refused by the handler. A row the model returns is returned by the handler too, with one
+// exception that is the token program's and outside the model: a vault, the LP supply or an LP burn that the token program
+// itself refuses (a vault above `u64::MAX` after a deposit, a mint above `u64::MAX`, a burn above the supply); there the handler
+// must refuse. The slippage bounds and the transfer-fee gross-up are outside the model and outside these rows.
 
 mod lean_vectors {
     use super::*;
@@ -13137,54 +13207,128 @@ mod lean_vectors {
         }
     }
 
-    /// The pure arithmetic of `process_deposit_all_token_types`: what the depositor pays into the vaults.
-    fn deposit_all(pool_token_amount: u64, minted: u64, va: u64, vb: u64, pa: u64, pb: u64) -> Option<Vec<u128>> {
-        let lp_a = Processor::lp_owned(va, pa).ok()?;
-        let lp_b = Processor::lp_owned(vb, pb).ok()?;
-        let results = ConstantProductCurve {}.pool_tokens_to_trading_tokens(
-            u128::from(pool_token_amount),
-            Processor::effective_lp_supply(minted),
-            u128::from(lp_a),
-            u128::from(lp_b),
-            RoundDirection::Ceiling,
-        )?;
-        let token_a_amount = to_u64(results.token_a_amount).ok()?;
-        if token_a_amount == 0 {
-            return None;
-        }
-        let token_b_amount = to_u64(results.token_b_amount).ok()?;
-        if token_b_amount == 0 {
-            return None;
-        }
-        Some(vec![u128::from(token_a_amount), u128::from(token_b_amount)])
+    fn set_token_amount(account: &mut SolanaAccount, amount: u64) {
+        let mut t = Account::unpack_from_slice(&account.data[..Account::LEN]).unwrap();
+        t.amount = amount;
+        t.pack_into_slice(&mut account.data[..Account::LEN]);
     }
 
-    /// The pure arithmetic of `process_withdraw_all_token_types` (the production build): what the vaults pay out.
-    fn withdraw_all(pool_token_amount: u64, minted: u64, va: u64, vb: u64, pa: u64, pb: u64) -> Option<Vec<u128>> {
-        let lp_a = Processor::lp_owned(va, pa).ok()?;
-        let lp_b = Processor::lp_owned(vb, pb).ok()?;
-        let results = ConstantProductCurve {}.pool_tokens_to_trading_tokens(
-            u128::from(pool_token_amount),
-            Processor::effective_lp_supply(minted),
-            u128::from(lp_a),
-            u128::from(lp_b),
-            RoundDirection::Floor,
-        )?;
-        let token_a_amount = to_u64(results.token_a_amount).ok()?;
-        if token_a_amount == 0 && lp_a != 0 {
+    fn set_supply(account: &mut SolanaAccount, supply: u64) {
+        let mut m = Mint::unpack(&account.data).unwrap();
+        m.supply = supply;
+        Mint::pack(m, &mut account.data).unwrap();
+    }
+
+    /// The pool of the row: vaults, counters and minted LP supply set directly.
+    fn set_pool(accounts: &mut SwapAccountInfo, minted: u64, va: u64, vb: u64, pa: u64, pb: u64) {
+        set_token_amount(&mut accounts.token_a_account, va);
+        set_token_amount(&mut accounts.token_b_account, vb);
+        set_supply(&mut accounts.pool_mint_account, minted);
+        let mut data = accounts.swap_account.data.clone();
+        let mut v2 = SwapV2::unpack_from_slice(&data[1..]).unwrap();
+        v2.protocol_fees_a = pa;
+        v2.protocol_fees_b = pb;
+        v2.pack_into_slice(&mut data[1..]);
+        accounts.swap_account.data = data;
+    }
+
+    /// What the real `process_deposit_all_token_types` took into the vaults: `None` when it refused, else the amounts paid into the
+    /// vaults of token A and B. Also checks the LP minted to the depositor is the pool-token amount.
+    #[allow(clippy::too_many_arguments)]
+    fn handler_deposit(
+        accounts: &mut SwapAccountInfo,
+        user_key: &Pubkey,
+        pool_token_amount: u64,
+        minted: u64,
+        va: u64,
+        vb: u64,
+        pa: u64,
+        pb: u64,
+    ) -> Option<Vec<u128>> {
+        let depositor_key = Pubkey::new_unique();
+        let (a_key, mut a_account, b_key, mut b_account, pool_key, mut pool_account) =
+            accounts.setup_token_accounts(user_key, &depositor_key, 0, 0, 0);
+        set_token_amount(&mut a_account, u64::MAX);
+        set_token_amount(&mut b_account, u64::MAX);
+        set_pool(accounts, minted, va, vb, pa, pb);
+        let res = accounts.deposit_all_token_types(
+            &depositor_key,
+            &a_key,
+            &mut a_account,
+            &b_key,
+            &mut b_account,
+            &pool_key,
+            &mut pool_account,
+            pool_token_amount,
+            u64::MAX,
+            u64::MAX,
+        );
+        if res.is_err() {
             return None;
         }
-        let token_b_amount = to_u64(results.token_b_amount).ok()?;
-        if token_b_amount == 0 && lp_b != 0 {
+        assert_eq!(token_amount(&pool_account), pool_token_amount, "the depositor is minted the pool tokens asked for");
+        assert_eq!(StateWithExtensions::<Mint>::unpack(&accounts.pool_mint_account.data).unwrap().base.supply, minted + pool_token_amount);
+        Some(vec![
+            u128::from(token_amount(&accounts.token_a_account) - va),
+            u128::from(token_amount(&accounts.token_b_account) - vb),
+        ])
+    }
+
+    /// What the real `process_withdraw_all_token_types` paid out of the vaults: `None` when it refused, else the amounts paid to the
+    /// withdrawer, which must equal what left the vaults, with the pool tokens burned.
+    #[allow(clippy::too_many_arguments)]
+    fn handler_withdraw(
+        accounts: &mut SwapAccountInfo,
+        user_key: &Pubkey,
+        pool_token_amount: u64,
+        minted: u64,
+        va: u64,
+        vb: u64,
+        pa: u64,
+        pb: u64,
+    ) -> Option<Vec<u128>> {
+        let withdrawer_key = Pubkey::new_unique();
+        let (a_key, mut a_account, b_key, mut b_account, pool_key, mut pool_account) =
+            accounts.setup_token_accounts(user_key, &withdrawer_key, 0, 0, 0);
+        set_token_amount(&mut pool_account, pool_token_amount);
+        set_pool(accounts, minted, va, vb, pa, pb);
+        let res = accounts.withdraw_all_token_types(
+            &withdrawer_key,
+            &pool_key,
+            &mut pool_account,
+            &a_key,
+            &mut a_account,
+            &b_key,
+            &mut b_account,
+            pool_token_amount,
+            0,
+            0,
+        );
+        if res.is_err() {
             return None;
         }
-        Some(vec![u128::from(token_a_amount), u128::from(token_b_amount)])
+        let paid_a = token_amount(&a_account);
+        let paid_b = token_amount(&b_account);
+        assert_eq!(va - token_amount(&accounts.token_a_account), paid_a, "what the vault lost is what the withdrawer got (A)");
+        assert_eq!(vb - token_amount(&accounts.token_b_account), paid_b, "what the vault lost is what the withdrawer got (B)");
+        assert_eq!(token_amount(&pool_account), 0, "the pool tokens are burned");
+        assert_eq!(StateWithExtensions::<Mint>::unpack(&accounts.pool_mint_account.data).unwrap().base.supply, minted - pool_token_amount);
+        Some(vec![u128::from(paid_a), u128::from(paid_b)])
+    }
+
+    /// A row the model returns that the token program itself refuses, which is outside the model.
+    fn token_program_refuses_deposit(pt: u64, minted: u64, va: u64, vb: u64, model: &[u128]) -> bool {
+        minted.checked_add(pt).is_none()
+            || va.checked_add(model[0] as u64).is_none()
+            || vb.checked_add(model[1] as u64).is_none()
     }
 
     #[test]
     fn rust_returns_what_the_lean_model_returns_on_lp_mint_and_burn() {
         let text = std::fs::read_to_string(PATH).expect("contracts/test/vectors/lean-fees.json is missing");
+        let (mut accounts, user_key) = rb_fixture(1_000_000, 1_000_000);
         let mut counts = std::collections::BTreeMap::<String, (usize, usize)>::new();
+        let mut token_program_refused = 0usize;
         for line in text.lines().filter(|l| l.starts_with("[\"")) {
             let cells: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
             let op = cells[0];
@@ -13194,20 +13338,44 @@ mod lean_vectors {
                     want(&cells[3..]),
                 ),
                 "effective_lp_supply" => (Some(vec![Processor::effective_lp_supply(u(cells[1]))]), want(&cells[2..])),
-                "deposit_all" => (
-                    deposit_all(u(cells[1]), u(cells[2]), u(cells[3]), u(cells[4]), u(cells[5]), u(cells[6])),
-                    want(&cells[7..]),
-                ),
-                "withdraw_all" => (
-                    withdraw_all(u(cells[1]), u(cells[2]), u(cells[3]), u(cells[4]), u(cells[5]), u(cells[6])),
-                    want(&cells[7..]),
-                ),
-                // The fee, curve and swap rows are replayed by `curve::base::test::lean_vectors`.
+                "deposit_all" => {
+                    let (pt, m, va, vb, pa, pb) = (u(cells[1]), u(cells[2]), u(cells[3]), u(cells[4]), u(cells[5]), u(cells[6]));
+                    let expected = want(&cells[7..]);
+                    let got = handler_deposit(&mut accounts, &user_key, pt, m, va, vb, pa, pb);
+                    match (&expected, &got) {
+                        (Some(model), None) if token_program_refuses_deposit(pt, m, va, vb, model) => {
+                            token_program_refused += 1;
+                            continue;
+                        }
+                        _ => (got, expected),
+                    }
+                }
+                "withdraw_all" => {
+                    let (pt, m, va, vb, pa, pb) = (u(cells[1]), u(cells[2]), u(cells[3]), u(cells[4]), u(cells[5]), u(cells[6]));
+                    let expected = want(&cells[7..]);
+                    let got = handler_withdraw(&mut accounts, &user_key, pt, m, va, vb, pa, pb);
+                    match (&expected, &got) {
+                        // A burn above the minted supply: the token program refuses it, outside the model.
+                        (Some(_), None) if pt > m => {
+                            token_program_refused += 1;
+                            continue;
+                        }
+                        _ => {
+                            // Above the supply the burn fails before any payout, so a row the model refuses is refused there too.
+                            if pt > m {
+                                assert_eq!(got, None, "a burn above the supply is refused: {line}");
+                                assert_eq!(expected, None, "a refused burn is a refused row: {line}");
+                            }
+                            (got, expected)
+                        }
+                    }
+                }
+                // The fee, curve, swap and validation rows are replayed by `curve::base::test::lean_vectors`.
                 "calculate_fee" | "checked_ceil_div" | "pre_trading_fee_amount" | "swap_to_exact_out" | "swap"
-                | "swap_for_exact_out" | "pool_tokens_to_trading_tokens" => continue,
+                | "swap_for_exact_out" | "pool_tokens_to_trading_tokens" | "fees_validate" => continue,
                 other => panic!("unknown operation {other} in {line}"),
             };
-            assert_eq!(got, expected, "the Rust and the Lean model differ on {line}");
+            assert_eq!(got, expected, "the real handler and the Lean model differ on {line}");
             let e = counts.entry(op.to_string()).or_default();
             if got.is_some() {
                 e.0 += 1;
@@ -13220,5 +13388,8 @@ mod lean_vectors {
             assert!(*some > 50 || op == "effective_lp_supply", "{op}: too few rows that return ({some})");
             assert!(*none > 5 || op == "effective_lp_supply", "{op}: too few rows that fail closed ({none})");
         }
+        eprintln!("lean_vectors: the real handlers ran {counts:?}; {token_program_refused} rows left to the token program");
+        // Rows the token program refuses are a small, named part of the file, not a way for a row to escape the comparison.
+        assert!(token_program_refused < 600, "too many rows left to the token program: {token_program_refused}");
     }
 }

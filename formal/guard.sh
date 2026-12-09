@@ -3,7 +3,7 @@
 # pinned lakefile.toml (and runs, so a `#eval` in it runs on the machine that runs the check), and build output under formal/.lake is taken as built when
 # its .trace and .hash files match. So the files in formal/ are an allowlist, formal/FILES (itself pinned in formal/TRUSTED), and nothing else may be there.
 #   formal/guard.sh tracked   what git tracks under formal/ is exactly formal/FILES: no other file, none missing, no symbolic link or submodule, no
-#                             lakefile.lean, nothing under a .lake directory; and formal/RomeDexFees/SOURCE names the five modelled Rust files and nothing else.
+#                             lakefile.lean, nothing under a .lake directory; and formal/RomeDexFees/SOURCE and formal/RomeDexClmm/SOURCE name the five modelled Rust files of each library and nothing else.
 #                             Needs git only.
 #   formal/guard.sh clean     the same, and what is present in formal/ is exactly the tracked files too, with no formal/.lake: the state of a fresh
 #                             checkout, which is what formal/check.sh requires before it makes a Lake call.
@@ -37,9 +37,11 @@ extra=$(comm -23 <(echo "$tracked") <(echo "$listed"))
 missing=$(comm -13 <(echo "$tracked") <(echo "$listed"))
 [ -z "$missing" ] || fail "$(echo "$missing" | sed -n 1p) is in formal/FILES but git does not track it"
 
-# SOURCE names the Rust the model was written from: these five files, and no other (a SOURCE that names a copy would pin the copy).
+# SOURCE names the Rust the model was written from: these five files of each library, and no other (a SOURCE that names a copy would pin the copy).
 want_source=$'program/src/curve/base.rs\nprogram/src/curve/calculator.rs\nprogram/src/curve/constant_product.rs\nprogram/src/curve/fees.rs\nprogram/src/processor.rs'
 [ "$(sed 's/^[0-9a-f]*  //' formal/RomeDexFees/SOURCE | sort)" = "$want_source" ] || fail "formal/RomeDexFees/SOURCE must name program/src/curve/{base,calculator,constant_product,fees}.rs, program/src/processor.rs and nothing else"
+want_clmm=$'clmm/src/curve/fee_math.rs\nclmm/src/curve/liquidity_math.rs\nclmm/src/curve/mod.rs\nclmm/src/curve/swap_math.rs\nclmm/src/curve/tick_math.rs'
+[ "$(sed 's/^[0-9a-f]*  //' formal/RomeDexClmm/SOURCE | sort)" = "$want_clmm" ] || fail "formal/RomeDexClmm/SOURCE must name clmm/src/curve/{fee_math,liquidity_math,mod,swap_math,tick_math}.rs and nothing else"
 
 [ "$MODE" = clean ] || exit 0
 # What is present: no formal/.lake before the first Lake call (an earlier run's output, or a restored cache, would be trusted), no lakefile.lean, no

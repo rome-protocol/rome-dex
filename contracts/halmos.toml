@@ -1,0 +1,6 @@
+# halmos settings for the router proofs (test/*Proofs.t.sol). Run from contracts/:  halmos --match-contract Proofs
+[global]
+# every loop in the router, the layout library and the proof bodies has a concrete bound of at most 34; 40 unrolls them all
+loop = 40
+# a solver timeout is a failure, never a pass
+solver-timeout-assertion = 120000

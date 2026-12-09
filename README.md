@@ -123,6 +123,37 @@ cd app && npm i && npm run dev                          # :3200  (reads app/chai
 
 **Quote source of truth:** `sdk/quote.mjs` / `sdk/clmm-quote.mjs` are byte-faithful mirrors of the on-chain math, kept in step with the on-chain math; the `app/lib/*quote*.ts` TS mirrors must track them.
 
+## Formal verification (Lean 4)
+
+Two parts of the arithmetic are proven in Lean 4: each theorem holds for every input that meets the hypotheses its row in [`formal/README.md`](./formal/README.md) lists, and says nothing about any other input. Each part is a hand-written Lean model of the Rust functions, one Lean function for each Rust function, with the same rounding and order of operations. Where a theorem is about a call, it speaks about a call that returned a value, except the ones that state a refusal.
+
+**The simple AMM** (`program/`, 23 pinned theorems and 11 pinned witnesses): the fee schedule, exact-in and exact-out swaps (including the fee gross-up), the pool's own reserves, and the arithmetic of LP mint and burn (deposit and withdraw of both tokens). The exact-in swap, LP and vault theorems need no condition on the fees. Five exact-out theorems (`gross_up_funds_fees`, `gross_up_exceeds_post`, `exact_out_funds_curve_input`, `exact_out_keeps_k` and `exact_out_matches_exact_in`) need the combined trade and owner fee to be below 100% of the input: the program's fee validation checks each fraction on its own and not their sum, and no curated tier (0.05%, 0.30%, 1.00%) comes near it. A further theorem shows that with a combined fee of 100% or more, a gross-up of a positive amount that returns, returns 0, so a configuration like that is outside what those five theorems say.
+
+**The concentrated-liquidity pool's pure math** (`clmm/src/curve/`, 47 pinned theorems and 10 pinned witnesses): the tick to price map is strictly increasing over the band; the price to tick map returns the largest tick whose price is at or below the given price, and the tick found for the price of a tick is that tick; the price table is a chain of rounded-down squarings and no entry is above its exact value; the token amounts for a price move are the exact values rounded as the pool needs, and the rounded-up and rounded-down amounts differ by at most 1; a swap step that returned never takes more than it was given, never overshoots its target price, and rounds in the pool's favour in both directions; and fee growth rounds down, so the fees credited never exceed the fee paid.
+
+Each theorem that has a hypothesis has a witness: a pinned, kernel-checked statement on a concrete instance (the curated fee tiers, a pool of real size, ticks of a real SOL/USDC pair) in which every hypothesis holds at once and the calls the theorem calls "returned" do return, so no theorem is true only because its hypotheses can never hold.
+
+How the proofs are tied to the shipped Rust: each model writes a file of test vectors (`contracts/test/vectors/lean-fees.json`, `contracts/test/vectors/lean-clmm.json`), and the programs' own tests replay every row against the real functions and demand the same result (`cargo test --lib lean_vectors` in `program/` and in `clmm/`; they also run in the ordinary `cargo test --lib` of the Rust jobs). For LP mint and burn, the replay runs the real deposit and withdraw handlers (`process_deposit_all_token_types`, `process_withdraw_all_token_types`) in the program's test harness on the pool of each row and compares what the vaults take in and pay out and the pool tokens minted or burned; the one exception is a row that the model returns and the token program itself refuses (a vault or the supply above `u64::MAX`, a burn above the supply), which the handler must refuse and which is counted, not compared further. The SHA-256 of each vector file is pinned in `formal/PINS`, and `formal/RomeDexFees/SOURCE` and `formal/RomeDexClmm/SOURCE` hold the SHA-256 of each modelled Rust file, so a change to one of them fails the check until the model, the proofs and the vectors have been looked at again. The theorem statements are pinned and judged by `lake comparator`, which rejects a changed statement, an added axiom, `sorry`, `admit` and `native_decide`.
+
+CI runs the three parts on every push to main and every pull request, each on its own fresh machine, and the Rust replay runs in the Rust jobs. To run it yourself you need Linux x86_64 with curl, zstd, git and bwrap (bubblewrap, with user namespaces allowed; see `formal/README.md`), and each part is meant to run on its own machine:
+
+```bash
+formal/check.sh proof-fees   # installs the pinned Lean release, judges the simple-AMM proofs, runs the checkers' tests
+formal/check.sh proof-clmm   # installs the pinned Lean release, judges the concentrated-liquidity proofs
+formal/check.sh vectors      # both vector files are what the models make
+(cd program && cargo test --lib lean_vectors)
+(cd clmm && cargo test --lib lean_vectors)
+```
+
+What this does not cover:
+
+- The concentrated-liquidity state machine: positions, the fee accounting across swaps and tick crossings, and the vault's solvency. Only the pure arithmetic of the pool's math files is proven, and how the engine uses it is not checked by the proofs.
+- The handlers' account handling and slippage bounds (the replay runs the real LP handlers without a slippage bound and without a transfer fee), cross-program calls, the compute budget, Token-2022 transfer fees, single-sided deposit and withdraw, the Solana runtime and the compiler's output.
+- The farm (emissions and claims) and orders programs, which are not modelled in Lean; they are covered by their own tests.
+- How close the computed CLMM price is to the exact price: that the computed price is within a stated distance of the exact `1.0001^(t/2)` price is not a theorem. What is proven is that the price is never above the exact value for a tick of 0 or more, that the table's entries are rounded-down squarings, and that ticks and prices are consistent and monotone.
+
+A Rust path that no vector reaches can still differ from a model, and a theorem is only as good as its statement. [`formal/README.md`](./formal/README.md) has the full theorem lists and every piece the proofs trust.
+
 ## Provenance
 
 The AMM core forks **[`spl-token-swap`](https://github.com/solana-labs/solana-program-library/tree/master/token-swap)** (Solana Labs, Apache-2.0). We keep the curve/fee math and add the parity layer — authority-agnostic instructions, an account-lean + ALT-friendly layout for a cheap EVM lane, `CreatePool` (no ephemeral signers, so the EVM lane can create pools), exact-out, and the dual-lane SDK/UI. The x·y=k curve is not the novel part — the two-lane parity layer is. See `LICENSE` + `NOTICE`.

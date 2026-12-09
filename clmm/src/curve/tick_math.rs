@@ -11,7 +11,9 @@ pub const MIN_SQRT_PRICE: u128 = 4295048016;
 /// `sqrt_price` at [`MAX_TICK`].
 pub const MAX_SQRT_PRICE: u128 = 79226673515399013880257568879;
 
-/// `round(sqrt(1.0001)^(2^i) * 2^64)` for `i` in `0..20`.
+/// `SQRT_RATIOS[0]` is `floor(sqrt(1.0001) * 2^64)`; each next entry is the one before it squared, divided by 2^64 and
+/// rounded down. So entry `i` is a chain of `i` rounded-down squarings, at or below `sqrt(1.0001)^(2^i) * 2^64`, not that
+/// value correctly rounded (`formal/README.md`, "What the table of constants is").
 const SQRT_RATIOS: [u128; 20] = [
     18447666387855959850,
     18448588748116922569,

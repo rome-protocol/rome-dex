@@ -850,6 +850,7 @@ mod mirror_vectors {
 
 mod lean_vectors {
     use super::*;
+    use crate::error::SwapError;
     use spl_math::checked_ceil_div::CheckedCeilDiv;
 
     const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/test/vectors/lean-fees.json");
@@ -865,6 +866,20 @@ mod lean_vectors {
             owner_trade_fee_numerator: n(a[2]) as u64,
             owner_trade_fee_denominator: n(a[3]) as u64,
             ..Fees::default()
+        }
+    }
+
+    /// All four fractions: trade, owner trade, owner withdraw, host (numerator then denominator each).
+    fn fees8(a: &[&str]) -> Fees {
+        Fees {
+            trade_fee_numerator: n(a[0]) as u64,
+            trade_fee_denominator: n(a[1]) as u64,
+            owner_trade_fee_numerator: n(a[2]) as u64,
+            owner_trade_fee_denominator: n(a[3]) as u64,
+            owner_withdraw_fee_numerator: n(a[4]) as u64,
+            owner_withdraw_fee_denominator: n(a[5]) as u64,
+            host_fee_numerator: n(a[6]) as u64,
+            host_fee_denominator: n(a[7]) as u64,
         }
     }
 
@@ -956,6 +971,22 @@ mod lean_vectors {
                     .map(|r| vec![r.token_a_amount, r.token_b_amount]),
                     want(&cells[6..]),
                 ),
+                "fees_validate" => {
+                    // `true` or `false`, as the model's `Fees.validate`: the Rust accepts with `Ok`, refuses with `InvalidFee`.
+                    let got = match fees8(&cells[1..9]).validate() {
+                        Ok(()) => "true",
+                        Err(SwapError::InvalidFee) => "false",
+                        Err(other) => panic!("Fees::validate refused with {other:?}, not InvalidFee: {line}"),
+                    };
+                    assert_eq!(got, cells[9], "the Rust and the Lean model differ on {line}");
+                    let e = counts.entry(op.to_string()).or_default();
+                    if got == "true" {
+                        e.0 += 1;
+                    } else {
+                        e.1 += 1;
+                    }
+                    continue;
+                }
                 // The processor's own arithmetic: replayed by `processor::tests::lean_vectors`, which reads the same file.
                 "lp_owned" | "effective_lp_supply" | "deposit_all" | "withdraw_all" => continue,
                 other => panic!("unknown operation {other} in {line}"),
@@ -969,7 +1000,7 @@ mod lean_vectors {
             }
         }
         // Every operation is replayed, and each has rows that succeed and rows that fail closed.
-        assert_eq!(counts.len(), 7, "an operation is missing from the file: {counts:?}");
+        assert_eq!(counts.len(), 8, "an operation is missing from the file: {counts:?}");
         for (op, (some, none)) in &counts {
             assert!(*some > 50 && *none > 5, "{op}: too few rows of one kind ({some} some, {none} none)");
         }

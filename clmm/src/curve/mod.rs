@@ -8,6 +8,7 @@ pub mod liquidity_math;
 pub mod swap_math;
 pub mod tick_math;
 
+#[cfg(test)] mod lean_vectors;
 #[cfg(test)] mod props;
 
 use {crate::error::ClmmError, spl_math::uint::U256, uint::construct_uint};

@@ -24,7 +24,18 @@
     "RomeDexFees.Proof.withdraw_rounds_down",
     "RomeDexFees.Proof.deposit_then_withdraw_returns_no_more",
     "RomeDexFees.Proof.deposit_value_per_share",
-    "RomeDexFees.Proof.withdraw_value_per_share"
+    "RomeDexFees.Proof.withdraw_value_per_share",
+    "RomeDexFees.Proof.witness_gross_up",
+    "RomeDexFees.Proof.witness_gross_up_free",
+    "RomeDexFees.Proof.witness_exact_out",
+    "RomeDexFees.Proof.witness_exact_out_then_exact_in_refused",
+    "RomeDexFees.Proof.witness_exact_in",
+    "RomeDexFees.Proof.witness_exact_in_fees_exceed_input",
+    "RomeDexFees.Proof.witness_lp_owned",
+    "RomeDexFees.Proof.witness_exact_in_lp_owned",
+    "RomeDexFees.Proof.witness_deposit_then_withdraw",
+    "RomeDexFees.Proof.witness_deposit_dust",
+    "RomeDexFees.Proof.witness_withdraw"
   ],
   "permitted_axioms": [
     "propext",

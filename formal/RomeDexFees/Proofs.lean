@@ -1,5 +1,6 @@
 -- The proofs of the theorems pinned in Challenge.lean (formal/comparator.json): the same names, the same statements. The helper lemmas are free.
 import RomeDexFees.Spec
+import RomeDexFees.Instances
 
 namespace RomeDexFees.Proof
 open RomeDexFees
@@ -1435,5 +1436,89 @@ theorem withdraw_value_per_share (pt minted va vb pa pb : Nat) (hpt : pt ≤ min
     congr 1
     omega
   · exact pps_product k1 k2
+
+/-! Witnesses: every hypothesis of the theorems each names holds on a concrete instance (statements in Challenge.lean), by kernel evaluation. -/
+
+section Witnesses
+open RomeDexFees.Witness
+
+theorem witness_gross_up :
+    tier_030.validate = true ∧ tier_030.combined_below_one ∧
+    ((tier_030.trade_fee_numerator ≠ 0 ∧ tier_030.trade_fee_denominator ≠ 0) ∨
+      (tier_030.owner_trade_fee_numerator ≠ 0 ∧ tier_030.owner_trade_fee_denominator ≠ 0)) ∧
+    0 < 1000000000 ∧
+    tier_030.pre_trading_fee_amount 1000000000 = some 1003009028 ∧
+    tier_030.trading_fee 1003009028 = some 2507522 ∧ tier_030.owner_trading_fee 1003009028 = some 501504 := by
+  unfold Fees.combined_below_one
+  and_intros <;> decide +kernel
+
+theorem witness_gross_up_free :
+    fees_full.validate = true ∧
+    (fees_full.trade_fee_numerator ≠ 0 ∧ fees_full.trade_fee_denominator ≠ 0 ∧
+      fees_full.owner_trade_fee_numerator ≠ 0 ∧ fees_full.owner_trade_fee_denominator ≠ 0) ∧
+    ¬ fees_full.combined_below_one ∧ 0 < 1000000000 ∧
+    fees_full.pre_trading_fee_amount 1000000000 = some 0 := by
+  unfold Fees.combined_below_one
+  and_intros <;> decide +kernel
+
+theorem witness_exact_out :
+    tier_030.validate = true ∧ tier_030.combined_below_one ∧
+    (constant_product.swap_to_exact_out 1000000000 usdc_reserve sol_reserve).map curve_fields = some (166694450, 1000000000) ∧
+    (SwapCurve.swap_for_exact_out tier_030 1000000000 usdc_reserve sol_reserve).map swap_fields =
+      some (1000167196039, 5999000000000, 167196039, 1000000000, 417990, 83598) ∧
+    (SwapCurve.swap tier_030 167196039 usdc_reserve sol_reserve).map swap_fields =
+      some (1000167196039, 5998999999989, 167196039, 1000000011, 417990, 83598) := by
+  unfold Fees.combined_below_one
+  and_intros <;> decide +kernel
+
+theorem witness_exact_out_then_exact_in_refused :
+    tier_030.validate = true ∧ tier_030.combined_below_one ∧
+    (SwapCurve.swap_for_exact_out tier_030 999 1 1000).map swap_fields = some (1004, 1, 1003, 999, 2, 1) ∧
+    SwapCurve.swap tier_030 1003 1 1000 = none := by
+  unfold Fees.combined_below_one
+  and_intros <;> decide +kernel
+
+theorem witness_exact_in :
+    (SwapCurve.swap tier_030 1000000000 usdc_reserve sol_reserve).map swap_fields =
+      some (1001000000000, 5994023958114, 1000000000, 5976041886, 2500000, 500000) := by
+  and_intros <;> decide +kernel
+
+theorem witness_exact_in_fees_exceed_input :
+    tier_030.trading_fee 1 = some 1 ∧ tier_030.owner_trading_fee 1 = some 1 ∧ 1 < 1 + 1 ∧
+    SwapCurve.swap tier_030 1 usdc_reserve sol_reserve = none := by
+  and_intros <;> decide +kernel
+
+theorem witness_lp_owned :
+    Processor.lp_owned (usdc_reserve + usdc_counter) usdc_counter = some usdc_reserve := by
+  and_intros <;> decide +kernel
+
+theorem witness_exact_in_lp_owned :
+    Processor.lp_owned (usdc_reserve + usdc_counter) usdc_counter = some usdc_reserve ∧
+    Processor.lp_owned sol_reserve 0 = some sol_reserve ∧
+    (SwapCurve.swap tier_030 1000000000 usdc_reserve sol_reserve).map swap_fields =
+      some (1001000000000, 5994023958114, 1000000000, 5976041886, 2500000, 500000) := by
+  and_intros <;> decide +kernel
+
+theorem witness_deposit_then_withdraw :
+    (Processor.deposit_all 10000000000 lp_minted (usdc_reserve + usdc_counter) sol_reserve usdc_counter 0).map pair_fields =
+      some (4082482903, 24494897418) ∧
+    (Processor.withdraw_all 10000000000 (lp_minted + 10000000000) (usdc_reserve + usdc_counter + 4082482903)
+      (sol_reserve + 24494897418) usdc_counter 0).map pair_fields = some (4082482902, 24494897417) := by
+  and_intros <;> decide +kernel
+
+theorem witness_deposit_dust :
+    Processor.lp_owned (usdc_reserve + usdc_counter) usdc_counter = some usdc_reserve ∧
+    Processor.lp_owned sol_reserve 0 = some sol_reserve ∧
+    (1 * usdc_reserve < Processor.effective_lp_supply lp_minted ∨ 1 * sol_reserve < Processor.effective_lp_supply lp_minted) ∧
+    Processor.deposit_all 1 lp_minted (usdc_reserve + usdc_counter) sol_reserve usdc_counter 0 = none := by
+  and_intros <;> decide +kernel
+
+theorem witness_withdraw :
+    10000000000 ≤ lp_minted ∧
+    (Processor.withdraw_all 10000000000 lp_minted (usdc_reserve + usdc_counter) sol_reserve usdc_counter 0).map pair_fields =
+      some (4082482902, 24494897417) := by
+  and_intros <;> decide +kernel
+
+end Witnesses
 
 end RomeDexFees.Proof
