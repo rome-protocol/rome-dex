@@ -29,6 +29,9 @@ import ClmmPanel from "@/components/ClmmPanel";
 import { PairIcon } from "@/components/TokenIcon";
 import { MenuSelect } from "@/components/MenuSelect";
 import MarketGap from "@/components/MarketGap";
+import { usePrice, usePriceStatus } from "@/components/UsdValue";
+import { marketRatio } from "@/lib/startPrice.mjs";
+import { depositPlan, poolPriceLabel } from "@/lib/clmmReprice.mjs";
 import { pairLabel, priceLine } from "@/lib/pairName.mjs";
 import { fmtRate } from "@/lib/marketGap.mjs";
 
@@ -178,6 +181,10 @@ export default function ClmmScreen() {
     return () => { live = false; clearInterval(t); };
   }, [chain, clmm]);
 
+  // Market prices of the pair (a hook: read before the early return below).
+  const price0 = usePrice(clmm?.mint0)?.price ?? null, price1 = usePrice(clmm?.mint1)?.price ?? null;
+  const pricesLoading = usePriceStatus().state === "loading";
+
   // Chains without a CLMM product: hide the whole surface.
   if (chain && configPools.length === 0 && devicePools.length === 0) {
     return (
@@ -195,6 +202,8 @@ export default function ClmmScreen() {
   const sym0 = clmm?.symbol0 ?? "";
   const sym1 = clmm?.symbol1 ?? "";
   const inRange = pool ? pool.liquidity > 0n : false;
+  // The same plan the range panel uses: an empty pool whose pair has no market price has no price of its own, so its price row reads as a reference.
+  const priceLabel = poolPriceLabel(pool ? depositPlan({ pool, marketRatio: marketRatio(price0, price1), pricesLoading, start: null }).mode : undefined);
 
   return (
     <div className="wrap page">
@@ -264,7 +273,7 @@ export default function ClmmScreen() {
               </div>
             )}
             <div className="kv-list">
-              <div className="kv-row"><span>Current price</span><b data-testid="clmm-price">{err ? "unavailable" : pool ? priceLine(sym0, sym1, pool.price, fmtRate) || "—" : "—"}</b></div>
+              <div className="kv-row"><span data-testid="clmm-price-label">{priceLabel}</span><b data-testid="clmm-price">{err ? "unavailable" : pool ? priceLine(sym0, sym1, pool.price, fmtRate) || "—" : "—"}</b></div>
               {pool && !err && <MarketGap symbolA={sym0} symbolB={sym1} bPerA={pool.price} compact />}
               <div className="kv-row"><span>Liquidity at this price</span><b data-testid="clmm-active" className={inRange ? "up" : ""}>{pool ? (inRange ? "Yes" : "None") : "—"}</b></div>
               <div className="kv-row"><span>Fee tier</span><b>{feePct}%</b></div>

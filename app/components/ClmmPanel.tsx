@@ -17,7 +17,7 @@ import type { FlowStep } from "@/lib/flowState";
 import { clmmConfig, fetchClmmPool, type ClmmPoolState, type ClmmConfigFlat } from "@/lib/clmm";
 import { trackedBands, discoverBands, saveBand, removeBand, type Band } from "@/lib/clmmPositions";
 import {
-  priceToTick, tickToPrice, getLiquidityForAmounts, getAmountsForLiquidity, type ClmmPosition,
+  priceToTick, tickToPrice, getLiquidityForAmounts, getAmountsForLiquidity, getSqrtPriceAtTick, sqrtPriceToPrice, type ClmmPosition,
 } from "@/lib/clmm-quote";
 import {
   openPosition, decreaseLiquidity, collectFees, closePosition, withdrawAndClose,
@@ -33,15 +33,16 @@ import { PairIcon, TokenIcon } from "@/components/TokenIcon";
 import { CONFIRMING_TEXT } from "@/lib/txWait.mjs";
 import { cleanAmountInput } from "@/lib/swapView.mjs";
 import { readClmmBalances } from "@/lib/clmmBalances";
-import { depositSetPrice, emptyPoolOffMarket, emptyPoolTolBpsOf } from "@/lib/clmmReprice.mjs";
-import { marketRatio } from "@/lib/startPrice.mjs";
+import { depositPlan, enteredStart, startPriceSkipsRangeGate, emptyPoolOffMarket, emptyPoolTolBpsOf } from "@/lib/clmmReprice.mjs";
+import { marketRatio, priceInput } from "@/lib/startPrice.mjs";
 import Link from "next/link";
 import { shortNote, shortLabel, presetBand, withdrawMins, bandProblem, groupDigits, closeStep, closeLeftNote, rangePrepStart } from "@/lib/clmmView.mjs";
 import { prepareClmmRangeSolana, prepareClmmRangeEvm, readClmmRentRates, clmmRangeExists, clmmRangeTopUpDue, type ClmmRentRates } from "@/lib/clmm-create-actions";
 import { clmmPrepareEstimate, clmmPrepareSolCost } from "@/lib/createCheck.mjs";
 import { clmmPrepareText } from "@/lib/createReview.mjs";
 import { solBalance } from "@/lib/balances";
-import { usePrice } from "./UsdValue";
+import { usePrice, usePriceStatus } from "./UsdValue";
+import HelpBalloon from "./HelpBalloon";
 import { fmtSig, fmtShort } from "@/lib/amounts.mjs";
 import { usdOf, approxUsd, sumUsd } from "@/lib/usd.mjs";
 import { ReviewToken, MintCopy } from "@/components/ReviewToken";
@@ -78,7 +79,6 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
   const wallet = useWallet();
   const { chain } = useActiveChain();
   const flow = useActionFlow();
-  const [pool, setPool] = useState<ClmmPoolState | null>(null);
   const [lowerPrice, setLowerPrice] = useState("");
   const [upperPrice, setUpperPrice] = useState("");
   const [amount0, setAmount0] = useState("");
@@ -113,6 +113,26 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
   const starts = useMemo(() => Object.keys(clmm?.tickArrays ?? {}).map(Number), [clmm]);
   const WINDOW_LO = starts.length ? tickToPrice(Math.min(...starts), D0, D1) : 0;
   const WINDOW_HI = starts.length ? tickToPrice(Math.max(...starts) + 88 * SP - SP, D0, D1) : 0;
+
+  // An EMPTY pool whose pair has no market price has no price of its own: anyone can set it, so the depositor sets the starting price and the deposit
+  // moves the pool there first (lib/clmmReprice.mjs depositPlan). The pool's price on chain is then only a reference. Priced pairs and pools with liquidity are as before.
+  const price0 = usePrice(clmm?.mint0)?.price ?? null, price1 = usePrice(clmm?.mint1)?.price ?? null;
+  const pricesLoading = usePriceStatus().state === "loading";
+  const [startText, setStartText] = useState("");
+  const startCheck = useMemo(
+    () => enteredStart({
+      text: startText, decimals0: D0, decimals1: D1, lo: WINDOW_LO, hi: WINDOW_HI, fmt: fmtPrice, quote: { priceToTick, getSqrtPriceAtTick, sqrtPriceToPrice },
+      hasArray: (tick: number) => !!chain && !!clmm && tickArrayFor(chain, tick, clmm) != null,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [startText, D0, D1, WINDOW_LO, WINDOW_HI, chain, clmm],
+  );
+  const mRatio = marketRatio(price0, price1);
+  // `plan.base` is the pool as the deposit sees it (its price, tick and caps); null while an empty unpriced pool has no starting price yet.
+  const [pool, setPool] = useState<ClmmPoolState | null>(null);
+  const plan = useMemo(() => (pool ? depositPlan({ pool, marketRatio: mRatio, pricesLoading, start: startCheck.start }) : null), [pool, mRatio, pricesLoading, startCheck.start]);
+  const calc = plan?.base ?? null;
+  const manual = plan?.mode === "manual";
 
   // EVM lane takes priority when both are connected (matches the swap card).
   const activeLane: "evm" | "sol" | null = wallet.evm ? "evm" : wallet.solana ? "sol" : null;
@@ -192,7 +212,9 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
 
   // A pool whose create stopped before its price-range account was made has none at its price: offer to make it (permissionless, the wallet pays its rent) before a position can open.
   // Whether it exists is read from the chain, for every pool (configured or not); while it is missing the chain is asked again every 15 s.
-  const wantStart = pool && clmm ? rangePrepStart({ currentTick: pool.currentTick, tickSpacing: clmm.tickSpacing, tickArrays: {} }) : null;
+  // Not for an empty pool with no market price while the pool has price-range accounts: the depositor's starting price decides where the pool goes (only a range that exists is accepted),
+  // so the on-chain price (which anyone can move while the pool is empty) never gates the form.
+  const wantStart = pool && clmm && !startPriceSkipsRangeGate(plan?.mode, starts.length) ? rangePrepStart({ currentTick: pool.currentTick, tickSpacing: clmm.tickSpacing, tickArrays: {} }) : null;
   const [rangeSeen, setRangeSeen] = useState<{ pool: string; start: number; exists: boolean } | null>(null);
   const [rangeTry, setRangeTry] = useState(0);
   const rangeProgram = clmm?.program, rangePool = clmm?.pool;
@@ -244,9 +266,13 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
 
   // A preset centers the band on the current price.
   const applyPreset = (pct: number, label: string): boolean => {
-    if (!pool) return false;
-    // Kept inside the pool's providable window: a preset never asks for a band the pool cannot take.
-    const b = presetBand(pool.price, pct, WINDOW_LO, WINDOW_HI);
+    if (!calc) {
+      // No starting price yet: remember the chip, it is applied once one is entered. A chosen band is never replaced by the default.
+      if (manual) { setPreset(label); defaulted.current = true; }
+      return false;
+    }
+    // Kept inside the pool's providable window: a preset never asks for a band the pool cannot take. Centred on the price the deposit uses.
+    const b = presetBand(calc.price, pct, WINDOW_LO, WINDOW_HI);
     if (!b) return false;
     setLowerPrice(fmtPrice(b.lower));
     setUpperPrice(fmtPrice(b.upper));
@@ -259,15 +285,23 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
     setLowerPrice(fmtPrice(WINDOW_LO * 1.0002));
     setUpperPrice(fmtPrice(WINDOW_HI * 0.9998));
     setPreset("all");
+    defaulted.current = true;
   };
   // The first time the pool is read, the band starts at +-10% (kept inside the window): the form works at once.
   // The panel is keyed by pool, so this runs again for every pool picked.
   useEffect(() => {
-    if (!pool || defaulted.current || !(WINDOW_HI > WINDOW_LO)) return;
+    if (!calc || defaulted.current || !(WINDOW_HI > WINDOW_LO)) return;
     // Marked done only once a band was really applied, so a read that could not make one is tried again.
     if (applyPreset(0.10, "±10%")) defaulted.current = true;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pool, WINDOW_LO, WINDOW_HI]);
+  }, [calc, WINDOW_LO, WINDOW_HI]);
+  // A chip's band follows the starting price the depositor sets (a typed band stays as typed).
+  useEffect(() => {
+    if (!manual || !calc || !preset || preset === "all") return;
+    const p = PRESETS.find((x) => x.label === preset);
+    if (p) applyPreset(p.pct, p.label);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [manual, calc?.sqrtPrice]);
   // Writing a price back as the band edge it really snaps to (the box says what will be used).
   const snapEdge = (text: string, set: (v: string) => void) => {
     const v = parseFloat(text);
@@ -294,23 +328,23 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
 
   // Deposit preview: token0 budget → L → both token amounts (pool-favor pay-in).
   const preview = useMemo(() => {
-    if (!pool || !band) return null;
+    if (!calc || !band) return null;
     // Size L from the box that was typed in. A band wholly below the price takes only token1, wholly above only token0:
     // that token's box is the one that counts (the other is shut), never a number typed under the other label.
-    const side = band.upper <= pool.currentTick ? 1 : band.lower > pool.currentTick ? 0 : typed;
+    const side = band.upper <= calc.currentTick ? 1 : band.lower > calc.currentTick ? 0 : typed;
     const BIG = 1n << 62n;
     let liquidity: bigint;
     if (side === 0) {
       const a0 = toRaw(amount0, D0);
       if (a0 <= 0n) return null;
-      liquidity = getLiquidityForAmounts(pool.sqrtPrice, pool.currentTick, band.lower, band.upper, a0, BIG);
+      liquidity = getLiquidityForAmounts(calc.sqrtPrice, calc.currentTick, band.lower, band.upper, a0, BIG);
     } else {
       const a1 = toRaw(amount1, D1);
       if (a1 <= 0n) return null;
-      liquidity = getLiquidityForAmounts(pool.sqrtPrice, pool.currentTick, band.lower, band.upper, BIG, a1);
+      liquidity = getLiquidityForAmounts(calc.sqrtPrice, calc.currentTick, band.lower, band.upper, BIG, a1);
     }
     if (liquidity <= 0n) return null;
-    const [need0, need1] = getAmountsForLiquidity(pool.sqrtPrice, pool.currentTick, band.lower, band.upper, liquidity, true);
+    const [need0, need1] = getAmountsForLiquidity(calc.sqrtPrice, calc.currentTick, band.lower, band.upper, liquidity, true);
     // Max bounds with 1% headroom for pool-favor rounding, never above what the wallet can put in (the open wraps up
     // to the max of SOL: a wallet that holds only a little more than it needs must not be asked for the headroom).
     const withRoom = (need: bigint, bal: bigint | undefined) => {
@@ -318,23 +352,22 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
       return bal === undefined || bal >= room ? room : bal > need ? bal : need;
     };
     return { liquidity, need0, need1, max0: withRoom(need0, walletBal?.b0), max1: withRoom(need1, walletBal?.b1) };
-  }, [pool, band, amount0, amount1, typed, walletBal]);
+  }, [calc, band, amount0, amount1, typed, walletBal]);
 
   // A band on one side of the price takes only one token.
-  const bandTakes: "both" | 0 | 1 = pool && band ? (band.upper <= pool.currentTick ? 1 : band.lower > pool.currentTick ? 0 : "both") : "both";
+  const bandTakes: "both" | 0 | 1 = calc && band ? (band.upper <= calc.currentTick ? 1 : band.lower > calc.currentTick ? 0 : "both") : "both";
   // Max: the largest deposit both balances cover, with a hair of room for rounding.
   const maxDeposit = () => {
-    if (!pool || !band || !walletBal) return;
-    let L = getLiquidityForAmounts(pool.sqrtPrice, pool.currentTick, band.lower, band.upper, walletBal.b0, walletBal.b1);
+    if (!calc || !band || !walletBal) return;
+    let L = getLiquidityForAmounts(calc.sqrtPrice, calc.currentTick, band.lower, band.upper, walletBal.b0, walletBal.b1);
     L -= L / 1000n;
     if (L <= 0n) return;
-    const [x0, x1] = getAmountsForLiquidity(pool.sqrtPrice, pool.currentTick, band.lower, band.upper, L, false);
+    const [x0, x1] = getAmountsForLiquidity(calc.sqrtPrice, calc.currentTick, band.lower, band.upper, L, false);
     if (x0 > 0n) { setTyped(0); setAmount0(fmtSig(x0, D0, 18)); } else { setTyped(1); setAmount1(fmtSig(x1, D1, 18)); }
   };
-  const price0 = usePrice(clmm?.mint0)?.price ?? null, price1 = usePrice(clmm?.mint1)?.price ?? null;
   const usd0 = (raw: bigint) => usdOf(price0, raw, D0), usd1 = (raw: bigint) => usdOf(price1, raw, D1);
   // A deposit into an empty pool sets its price to the one on chain: far from the market, the first deposit would be arbitraged.
-  const offMarket = !!pool && emptyPoolOffMarket(pool, marketRatio(price0, price1), emptyPoolTolBpsOf(chain));
+  const offMarket = !!pool && emptyPoolOffMarket(pool, mRatio, emptyPoolTolBpsOf(chain));
 
   // Wallet can't cover what this open would move → gate with guidance instead
   // of letting the chain reject it.
@@ -366,7 +399,7 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
   }
 
   async function openInner() {
-    if (!owner || !band || !preview || !activeLane || !chain || !clmm) return;
+    if (!owner || !band || !preview || !plan || !activeLane || !chain || !clmm) return;
     // Index the band BEFORE submitting: if the tx lands but the UI errors
     // after, the position stays findable (display chain-verifies every band).
     saveBand(owner.toBase58(), clmm.pool, band);
@@ -385,7 +418,7 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
         const r = await openPositionEvm(chain, {
           eoa: wallet.evm!, tickLower: band.lower, tickUpper: band.upper,
           liquidity: preview.liquidity, amount0Max: preview.max0, amount1Max: preview.max1,
-          setPrice: pool ? depositSetPrice(pool) : null,
+          setPrice: plan.setPrice,
           onStage: (s) => flow.step(s === "setup" ? "setup" : "confirm", "active"),
         }, clmm);
         txHash = r.txHash;
@@ -396,7 +429,7 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
         const r = await openPosition(chain, {
           owner, tickLower: band.lower, tickUpper: band.upper,
           liquidity: preview.liquidity, amount0Max: preview.max0, amount1Max: preview.max1,
-          setPrice: pool ? depositSetPrice(pool) : null,
+          setPrice: plan.setPrice,
           onSign: () => flow.step("confirm", "active"),
           onConfirming: (sig) => flow.confirming(sig, explorerUrl(sig, chain), CONFIRMING_TEXT),
         }, clmm);
@@ -545,6 +578,28 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
           </div>
         );
       })() : (<>
+      {manual && pool && (
+        <div data-testid="clmm-start" style={{ margin: "8px 0 4px" }}>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <span className="k" style={{ fontSize: 13.5, color: "var(--muted)" }}>Starting price · {S1} per {S0}</span>
+            <HelpBalloon label="About the starting price" testid="clmm-start-help">
+              An empty pool&apos;s price can be set by anyone, so the first depositor chooses it.<br />
+              The pool is moved to your price before your deposit.<br />
+              Enter the price you mean. The pool&apos;s current price is only a reference.
+            </HelpBalloon>
+          </div>
+          <input className="in" style={{ marginTop: 4 }} data-testid="clmm-start-price" aria-label={`Starting price, ${S1} per ${S0}`} aria-invalid={!!startCheck.problem} value={startText}
+            onChange={(e) => setStartText((prev) => cleanAmountInput(prev, e.target.value, PRICE_BOX_DEC))} placeholder="0.00" inputMode="decimal" />
+          <div className="sub" style={{ color: "var(--muted)", fontSize: 13.5, marginTop: 4 }}>
+            Pool now{" "}
+            <button type="button" className="chip" data-testid="clmm-start-ref" aria-label={`Use the pool's current price, ${fmtPrice(pool.price)}`} onClick={() => setStartText(priceInput(pool.price))}>{fmtPrice(pool.price)}</button>
+            {" "}· tap to use
+          </div>
+          {startCheck.problem && (
+            <div className="note err" style={{ marginTop: 8, maxHeight: "none" }} data-testid="clmm-start-invalid" role="alert">{startCheck.problem}</div>
+          )}
+        </div>
+      )}
       <div className="chips" style={{ margin: "8px 0 4px", flexWrap: "wrap" }}>
         {PRESETS.map((p) => (
           <button key={p.label} className="chip" aria-pressed={preset === p.label} data-testid={`clmm-preset-${p.label}`} onClick={() => applyPreset(p.pct, p.label)}>{p.label}</button>
@@ -555,15 +610,15 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
       <div style={{ display: "flex", gap: 10 }}>
         <label style={{ flex: 1 }}>
           <div className="k" style={{ fontSize: 13.5, color: "var(--muted)" }}>Min price</div>
-          <input className="in" data-testid="clmm-lower" value={lowerPrice} onChange={(e) => { setPreset(null); setLowerPrice((prev) => cleanAmountInput(prev, e.target.value, PRICE_BOX_DEC)); }} onBlur={() => snapEdge(lowerPrice, setLowerPrice)} placeholder="0.00" inputMode="decimal" />
+          <input className="in" data-testid="clmm-lower" value={lowerPrice} onChange={(e) => { setPreset(null); defaulted.current = true; setLowerPrice((prev) => cleanAmountInput(prev, e.target.value, PRICE_BOX_DEC)); }} onBlur={() => snapEdge(lowerPrice, setLowerPrice)} placeholder="0.00" inputMode="decimal" />
         </label>
         <label style={{ flex: 1 }}>
           <div className="k" style={{ fontSize: 13.5, color: "var(--muted)" }}>Max price</div>
-          <input className="in" data-testid="clmm-upper" value={upperPrice} onChange={(e) => { setPreset(null); setUpperPrice((prev) => cleanAmountInput(prev, e.target.value, PRICE_BOX_DEC)); }} onBlur={() => snapEdge(upperPrice, setUpperPrice)} placeholder="0.00" inputMode="decimal" />
+          <input className="in" data-testid="clmm-upper" value={upperPrice} onChange={(e) => { setPreset(null); defaulted.current = true; setUpperPrice((prev) => cleanAmountInput(prev, e.target.value, PRICE_BOX_DEC)); }} onBlur={() => snapEdge(upperPrice, setUpperPrice)} placeholder="0.00" inputMode="decimal" />
         </label>
       </div>
       <div className="sub" style={{ color: "var(--muted)", fontSize: 13.5, marginTop: 4 }}>
-        {S1} per {S0} · pool trades near {pool ? fmtPrice(pool.price) : "…"} · providable range {fmtPrice(WINDOW_LO)}–{fmtPrice(WINDOW_HI)}
+        {S1} per {S0} · {manual ? (calc ? `starts at ${fmtPrice(calc.price)}` : "starting price not set") : `pool trades near ${pool ? fmtPrice(pool.price) : "…"}`} · providable range {fmtPrice(WINDOW_LO)}–{fmtPrice(WINDOW_HI)}
       </div>
 
       {([0, 1] as const).map((i) => {
@@ -645,7 +700,7 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
           {(() => {
             // The same review for every add to an unlisted or tagged pool, its creator's included.
             const rf = addReviewFacts({
-              symA: S0, symB: S1, mintA: clmm.mint0, mintB: clmm.mint1, perA: pool ? fmtPrice(pool.price) : null,
+              symA: S0, symB: S1, mintA: clmm.mint0, mintB: clmm.mint1, perA: calc ? fmtPrice(calc.price) : null,
               deposit: { a: fmtRaw(preview.need0, D0), b: fmtRaw(preview.need1, D1) }, lp: "", review,
             }) as { mints: { symbol: string; mint: string; short: string }[]; warning: string; price: string | null; deposit: string };
             return <>
@@ -675,10 +730,10 @@ export default function ClmmPanel({ cfg: cfgProp, review, reviewLoading, onRange
         className="btn block"
         data-testid="clmm-open-btn"
         style={{ marginTop: 12 }}
-        disabled={!band || !preview || short || offMarket || flow.flow.phase === "running" || sending || (!!reviewLoading && !review)}
+        disabled={!plan?.base || !band || !preview || short || offMarket || flow.flow.phase === "running" || sending || (!!reviewLoading && !review)}
         onClick={review ? () => setReviewing(true) : open}
       >
-        {flow.flow.phase === "running" || sending ? "Opening…" : !band ? "Set a price band" : !preview ? "Enter an amount" : offMarket ? "Pool is off market" : short && shortArgs ? (shortLabel(shortArgs) ?? "Not enough in your wallet") : reviewLoading && !review ? "Reading pool…" : existing ? "Add to your position" : "Open position"}
+        {flow.flow.phase === "running" || sending ? "Opening…" : plan?.mode === "pending" ? "Reading prices…" : manual && !calc ? "Set a starting price" : !band ? "Set a price band" : !preview ? "Enter an amount" : offMarket ? "Pool is off market" : short && shortArgs ? (shortLabel(shortArgs) ?? "Not enough in your wallet") : reviewLoading && !review ? "Reading pool…" : existing ? "Add to your position" : "Open position"}
       </button>}
       </>)}
 
