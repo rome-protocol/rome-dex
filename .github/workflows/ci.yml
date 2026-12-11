@@ -33,16 +33,16 @@ jobs:
         if: matrix.crate == 'program' || matrix.crate == 'clmm'
         working-directory: ${{ matrix.crate }}
         env:
-          WANT: ${{ matrix.crate == 'program' && '2' || '1' }}
+          WANT: 2
         run: |
           set -o pipefail
           cargo test --lib --locked lean_vectors 2>&1 | tee replay.log
           grep -E "test result: ok\. ${WANT} passed; 0 failed" replay.log || { echo 'FATAL: the Lean vector replay did not run'; exit 1; }
-  # The Lean proofs (formal/README.md): the simple AMM's fee, swap and LP mint and burn math, and the concentrated-liquidity pool's pure math. Three jobs, each on a fresh
+  # The Lean proofs (formal/README.md): the simple AMM's fee, swap and LP mint and burn math, and the concentrated-liquidity pool's pure math and its state machine. Four jobs (proof-fees, proof-clmm, proof-clmm-state, vectors), each on a fresh
   # machine: the build of a Proofs.lean writes formal/.lake, which Lake takes as built, so two verdicts on one machine could let the first build plant what the second takes
-  # as built; and Vectors.lean, which formal/TRUSTED does not pin, shares no machine with a proof job.
+  # as built; and Vectors.lean, which formal/TRUSTED does not pin, shares no machine with a proof job and, in the vectors job, runs only after the mutants (TRUSTED files only) are built and checked.
   # The replay of the vectors the Lean models write runs in the rust jobs above: `cargo test --lib` in program/ runs the two `lean_vectors` tests (fees and curve, LP mint and
-  # burn), and in clmm/ the one `lean_vectors` test of the pool's math; the step after it fails the job if the replay ran no test.
+  # burn), and in clmm/ the two `lean_vectors` tests (the pool's math, and the state machine run through the real handlers); the step after it fails the job if the replay ran no test.
   proof-fees:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -83,6 +83,26 @@ jobs:
           formal/check.sh proof-clmm
           end=$(date +%s)
           echo "formal/check.sh proof-clmm: $((end - start)) s on ubuntu-latest (Lean download, proofs)" | tee -a "$GITHUB_STEP_SUMMARY"
+  proof-clmm-state:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: The sandbox lake comparator builds the proofs in (bubblewrap)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          # Ubuntu 24.04 lets only programs with an AppArmor profile create user namespaces, and bwrap needs them.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --unshare-all true
+      - name: Check the proofs of the concentrated-liquidity state machine
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          formal/check.sh proof-clmm-state
+          end=$(date +%s)
+          echo "formal/check.sh proof-clmm-state: $((end - start)) s on ubuntu-latest (Lean download, proofs)" | tee -a "$GITHUB_STEP_SUMMARY"
   vectors:
     runs-on: ubuntu-latest
     timeout-minutes: 30

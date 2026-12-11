@@ -46,6 +46,7 @@ use {
     solana_program::{account_info::AccountInfo, program_error::ProgramError, system_program},
 };
 
+#[derive(Clone)]
 struct Acct {
     key: Pubkey,
     owner: Pubkey,
@@ -441,3 +442,6 @@ fn swap_refuses_the_same_array_twice_not_only_side_by_side() {
         ClmmError::InvalidTickArraySequence.into()
     );
 }
+
+mod guards;
+mod lean_state;

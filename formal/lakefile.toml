@@ -1,5 +1,5 @@
 name = "formal"
-defaultTargets = ["RomeDexFees", "RomeDexClmm"]
+defaultTargets = ["RomeDexFees", "RomeDexClmm", "RomeDexClmmState"]
 
 [[lean_lib]]
 name = "RomeDexFees"
@@ -14,6 +14,13 @@ name = "RomeDexClmm"
 globs = ["RomeDexClmm.+"]
 
 [[lean_lib]]
+name = "RomeDexClmmState"
+# The concentrated-liquidity pool as a state machine: the model of the handlers (RomeDexClmmState/Spec.lean), the vector tool, the pinned statements (RomeDexClmmState/Challenge.lean), the proofs
+# and the mutants (RomeDexClmmState/Mutants.lean, outside the comparator). It imports RomeDexClmm/Spec.lean for the curve functions and the proofs of RomeDexClmm for the facts about them, and needs
+# Lean's own library only.
+globs = ["RomeDexClmmState.+"]
+
+[[lean_lib]]
 name = "Challenge"
 # Challenge.lean: the pinned statements (RomeDexFees/Challenge.lean). `lake comparator` builds it on its own, before any proof, and judges Solution against
 # it (comparator.json).
@@ -21,6 +28,14 @@ name = "Challenge"
 [[lean_lib]]
 name = "ChallengeClmm"
 # ChallengeClmm.lean: the pinned statements of RomeDexClmm/Challenge.lean, judged against SolutionClmm by comparator-clmm.json.
+
+[[lean_lib]]
+name = "ChallengeClmmState"
+# ChallengeClmmState.lean: the pinned statements of RomeDexClmmState/Challenge.lean, judged against SolutionClmmState by comparator-clmm-state.json.
+
+[[lean_lib]]
+name = "SolutionClmmState"
+# SolutionClmmState.lean: imports RomeDexClmmState/Proofs.lean. Built only inside the comparator's sandbox.
 
 [[lean_lib]]
 name = "SolutionClmm"

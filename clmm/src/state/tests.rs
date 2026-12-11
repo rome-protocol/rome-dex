@@ -428,3 +428,309 @@ proptest! {
         prop_assert_eq!(got, want.map(|b| (first + *b as i64 * span) as i32));
     }
 }
+
+// ── the byte layer, over every placement ────────────────────────────────
+//
+// The two tests below take a while in a debug build, so they are `#[ignore]`d and run in release by an explicit CI step. The slot test covers
+// every placement (every slot of every array of the band at each tier). The bitmap test covers the listed bitmap families, not all bitmaps.
+// The Lean model of the state machine takes as given what they check: that a tick slot reads back what was written and nothing else moves,
+// and that the bitmap lookups are the nearest set bit of a plain scan.
+
+const TIER_SPACINGS: [u16; 3] = [8, 64, 128];
+
+/// The starts of every tick array of the band at `spacing`.
+fn array_starts(spacing: u16) -> Vec<i32> {
+    let span = TICK_ARRAY_SIZE as i64 * spacing as i64;
+    let first = (MIN_TICK as i64).div_euclid(span) * span;
+    (0..tick_array_count(spacing)).map(|i| (first + i as i64 * span) as i32).collect()
+}
+
+/// A tick whose every byte is non-zero, with a negative net.
+fn full_tick() -> Tick {
+    Tick {
+        liquidity_gross: u128::from_le_bytes(std::array::from_fn(|i| 0x10 + i as u8)),
+        liquidity_net: i128::from_le_bytes(std::array::from_fn(|i| 0xA0 + i as u8)),
+        fee_growth_outside_0: u128::from_le_bytes(std::array::from_fn(|i| 0x30 + i as u8)),
+        fee_growth_outside_1: u128::from_le_bytes(std::array::from_fn(|i| 0x50 + i as u8)),
+    }
+}
+
+/// A tick with no liquidity and everything else non-zero: not initialized, but not all zero.
+fn dead_tick() -> Tick {
+    Tick { liquidity_gross: 0, ..full_tick() }
+}
+
+/// The tick every slot holds before the one under test is written: distinct per slot, initialized.
+fn background(slot: usize) -> Tick {
+    Tick {
+        liquidity_gross: slot as u128 + 1,
+        liquidity_net: -(slot as i128) - 1,
+        fee_growth_outside_0: ((slot as u128) << 70) | 0x0101,
+        fee_growth_outside_1: u128::MAX - slot as u128,
+    }
+}
+
+/// For each tier, each array of the band and each of its 88 slots: a tick written through `set_tick` reads back through `get_tick`; no other byte of the
+/// account changes (the header and the other 87 slots included); `slot_initialized` is whether the written liquidity is non-zero; and `tick_offset` accepts
+/// exactly the aligned ticks of the array, refusing every misaligned tick near it and every aligned tick of the band outside it.
+#[test]
+#[ignore = "exhaustive (132,000 placements): run by the explicit CI step, not by the default test run"]
+fn exhaustive_byte_layer_slots() {
+    let started = std::time::Instant::now();
+    let pool = Pubkey::new_unique();
+    let (mut placements, mut offsets) = (0u64, 0u64);
+    for spacing in TIER_SPACINGS {
+        let sp = spacing as i32;
+        let span = TICK_ARRAY_SIZE as i32 * sp;
+        let starts = array_starts(spacing);
+        assert_eq!(starts.len(), tick_array_count(spacing));
+        let aligned_band: Vec<i32> =
+            ((MIN_TICK.div_euclid(sp) - 1)..=(MAX_TICK.div_euclid(sp) + 1)).map(|k| k * sp).collect();
+        for &start in &starts {
+            let mut base = vec![0u8; TICK_ARRAY_LEN];
+            pack_tick_array_header(&mut base, 7, &pool, start);
+            for j in 0..TICK_ARRAY_SIZE {
+                set_tick(&mut base, start, spacing, start + j as i32 * sp, &background(j)).unwrap();
+            }
+            for slot in 0..TICK_ARRAY_SIZE {
+                let tick = start + slot as i32 * sp;
+                let off = TICK_ARRAY_HEADER_LEN + slot * TICK_LEN;
+                for written in [full_tick(), dead_tick(), Tick::default()] {
+                    let mut data = base.clone();
+                    set_tick(&mut data, start, spacing, tick, &written).unwrap();
+                    assert_eq!(get_tick(&data, start, spacing, tick), Ok(written), "spacing {spacing} start {start} slot {slot}");
+                    assert_eq!(data[..off], base[..off], "bytes before slot {slot} of {start} at spacing {spacing}");
+                    assert_eq!(data[off + TICK_LEN..], base[off + TICK_LEN..], "bytes after slot {slot} of {start} at spacing {spacing}");
+                    assert_eq!(slot_initialized(&data, slot), written.liquidity_gross != 0);
+                    assert_eq!(unpack_tick_array_header(&data).unwrap(), (7, pool, start));
+                    placements += 1;
+                }
+                assert_eq!(tick_offset(start, spacing, tick), Ok(off));
+            }
+            // Every aligned tick of the band: inside the array it has its slot's offset, outside it is out of bounds.
+            for &t in &aligned_band {
+                let want = if (start..start + span).contains(&t) {
+                    Ok(TICK_ARRAY_HEADER_LEN + ((t - start) / sp) as usize * TICK_LEN)
+                } else {
+                    Err(ClmmError::TickOutOfBounds)
+                };
+                assert_eq!(tick_offset(start, spacing, t), want, "spacing {spacing} start {start} tick {t}");
+                offsets += 1;
+            }
+            // Every misaligned tick from one slot before the array to one after it.
+            for t in (start - sp)..=(start + span + sp) {
+                if (t - start) % sp != 0 {
+                    assert_eq!(tick_offset(start, spacing, t), Err(ClmmError::InvalidTickRange), "spacing {spacing} start {start} tick {t}");
+                    offsets += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(placements, 3 * 132_000);
+    println!(
+        "exhaustive_byte_layer_slots: {placements} slot writes over 1,500 arrays, {offsets} offsets checked, {:.1?}",
+        started.elapsed()
+    );
+}
+
+/// The set bits of `pool`'s bitmap below the band's bit count, ascending: the plain reading the lookups are held to.
+fn set_bits(pool: &Pool) -> Vec<usize> {
+    let n = tick_array_count(pool.tick_spacing);
+    (0..n).filter(|b| (pool.tick_array_bitmap[b / 8] >> (b % 8)) & 1 == 1).collect()
+}
+
+/// Checks `array_initialized` for every bit and `next_initialized_array` for each of `probes` (any `start`, in both directions) against a scan of the set
+/// bits. A probe's array is the one that holds it, or the one just below the band or just above it. Returns the number of lookups made.
+fn check_against_a_scan(pool: &Pool, probes: &[i64]) -> u64 {
+    let spacing = pool.tick_spacing;
+    let span = TICK_ARRAY_SIZE as i64 * spacing as i64;
+    let first = (MIN_TICK as i64).div_euclid(span) * span;
+    let n = tick_array_count(spacing);
+    let set = set_bits(pool);
+    let mut is_set = vec![false; n];
+    for b in &set {
+        is_set[*b] = true;
+    }
+    for b in 0..n {
+        assert_eq!(pool.array_initialized((first + b as i64 * span) as i32), is_set[b], "spacing {spacing} bit {b}");
+    }
+    let mut lookups = n as u64;
+    for &start in probes {
+        // The array holding `start`, as an index; -1 below the band and n above it.
+        let holder: i64 = if start < first {
+            -1
+        } else if start >= first + n as i64 * span {
+            n as i64
+        } else {
+            (start - first) / span
+        };
+        let down = (0..holder.clamp(0, n as i64) as usize).rev().find(|b| is_set[*b]);
+        let up = ((holder + 1).max(0) as usize..n).find(|b| is_set[*b]);
+        let at = |b: Option<usize>| b.map(|b| (first + b as i64 * span) as i32);
+        assert_eq!(pool.next_initialized_array(start as i32, true), at(down), "spacing {spacing} down from {start}");
+        assert_eq!(pool.next_initialized_array(start as i32, false), at(up), "spacing {spacing} up from {start}");
+        lookups += 2;
+    }
+    lookups
+}
+
+/// Probe starts: the array start of each bit from just below the band to just above it, and for the bits `near` the same with the starts one unit and one
+/// span-minus-one unit into the array (a start that is not an array start), and the extremes of `i32`.
+fn probe_starts(spacing: u16, bits: std::ops::RangeInclusive<i64>, offsets_too: bool) -> Vec<i64> {
+    let span = TICK_ARRAY_SIZE as i64 * spacing as i64;
+    let first = (MIN_TICK as i64).div_euclid(span) * span;
+    let n = tick_array_count(spacing) as i64;
+    let mut v = Vec::new();
+    for h in bits {
+        let base = first + h * span;
+        v.push(base);
+        if offsets_too && (0..n).contains(&h) {
+            v.extend([base + 1, base + span - 1]);
+        }
+    }
+    v.extend([i32::MIN as i64, i32::MAX as i64, first - 1, first + n * span]);
+    v.retain(|s| (i32::MIN as i64..=i32::MAX as i64).contains(s));
+    v
+}
+
+fn pool_with(spacing: u16, bytes: [u8; BITMAP_LEN]) -> Pool {
+    Pool { tick_spacing: spacing, tick_array_bitmap: bytes, ..Pool::default() }
+}
+
+/// For each tier: the empty and the full bitmap; every single bit, set through `set_array_initialized` (the other bits and the refusals of a start that is no
+/// array start or lies outside the band included); every value of every byte of the bitmap, with the probes around it; every pair of bits (all pairs at
+/// the two wide tiers, pairs up to 17 apart at the narrow one). The lookups are the nearest set bit of a linear scan in each case.
+#[test]
+#[ignore = "the listed bitmap families (millions of lookups): run by the explicit CI step, not by the default test run"]
+fn exhaustive_byte_layer_bitmap() {
+    let started = std::time::Instant::now();
+    let mut lookups = 0u64;
+    for spacing in TIER_SPACINGS {
+        let n = tick_array_count(spacing);
+        let span = TICK_ARRAY_SIZE as i64 * spacing as i64;
+        let first = (MIN_TICK as i64).div_euclid(span) * span;
+        let start_of_bit = |b: usize| (first + b as i64 * span) as i32;
+        let all = probe_starts(spacing, -1..=n as i64, true);
+        let all_starts_only = probe_starts(spacing, -1..=n as i64, false);
+
+        lookups += check_against_a_scan(&pool_with(spacing, [0; BITMAP_LEN]), &all);
+        lookups += check_against_a_scan(&pool_with(spacing, [0xFF; BITMAP_LEN]), &all);
+
+        // Every single bit, through the setter.
+        for b in 0..n {
+            let mut pool = pool_with(spacing, [0; BITMAP_LEN]);
+            pool.set_array_initialized(start_of_bit(b), true).unwrap();
+            let mut want = [0u8; BITMAP_LEN];
+            want[b / 8] = 1 << (b % 8);
+            assert_eq!(pool.tick_array_bitmap, want, "spacing {spacing} bit {b}");
+            lookups += check_against_a_scan(&pool, &all_starts_only);
+            let near = probe_starts(spacing, (b as i64 - 18)..=(b as i64 + 18), true);
+            lookups += check_against_a_scan(&pool, &near);
+            // A start that is no array start, and an array outside the band, are refused and change nothing.
+            for bad in [start_of_bit(b) + 1, start_of_bit(b) + span as i32 - 1] {
+                assert_eq!(pool.set_array_initialized(bad, true), Err(ClmmError::TickOutOfBounds));
+                assert_eq!(pool.tick_array_bitmap, want);
+            }
+            // The setter clears it again, and setting it twice is the same as once.
+            pool.set_array_initialized(start_of_bit(b), true).unwrap();
+            assert_eq!(pool.tick_array_bitmap, want);
+            pool.set_array_initialized(start_of_bit(b), false).unwrap();
+            assert_eq!(pool.tick_array_bitmap, [0; BITMAP_LEN]);
+            // The same bit in a full bitmap clears alone.
+            let mut full = pool_with(spacing, [0xFF; BITMAP_LEN]);
+            full.set_array_initialized(start_of_bit(b), false).unwrap();
+            let mut want_full = [0xFFu8; BITMAP_LEN];
+            want_full[b / 8] &= !(1 << (b % 8));
+            assert_eq!(full.tick_array_bitmap, want_full);
+        }
+        for bad in [first as i32 - span as i32, start_of_bit(n - 1) + span as i32, i32::MIN, i32::MAX] {
+            let mut pool = pool_with(spacing, [0; BITMAP_LEN]);
+            assert_eq!(pool.set_array_initialized(bad, true), Err(ClmmError::TickOutOfBounds), "start {bad}");
+            assert!(!pool.array_initialized(bad));
+            assert_eq!(pool.tick_array_bitmap, [0; BITMAP_LEN], "start {bad} changes nothing");
+            let mut full = pool_with(spacing, [0xFF; BITMAP_LEN]);
+            assert_eq!(full.set_array_initialized(bad, false), Err(ClmmError::TickOutOfBounds), "start {bad}");
+            assert_eq!(full.tick_array_bitmap, [0xFF; BITMAP_LEN], "start {bad} changes nothing");
+        }
+
+        // Every value of every byte (the bytes past the band's bits are read as zero bits there are no arrays for).
+        for i in 0..BITMAP_LEN {
+            for v in 0..=255u8 {
+                let mut bytes = [0u8; BITMAP_LEN];
+                bytes[i] = v;
+                let around = probe_starts(spacing, (8 * i as i64 - 17)..=(8 * i as i64 + 24), true);
+                lookups += check_against_a_scan(&pool_with(spacing, bytes), &around);
+            }
+        }
+
+        // Every pair of bits.
+        for b1 in 0..n {
+            let last = if spacing == 8 { (b1 + 17).min(n - 1) } else { n - 1 };
+            for b2 in (b1 + 1)..=last {
+                let mut bytes = [0u8; BITMAP_LEN];
+                bytes[b1 / 8] |= 1 << (b1 % 8);
+                bytes[b2 / 8] |= 1 << (b2 % 8);
+                let probes = if spacing == 8 {
+                    probe_starts(spacing, (b1 as i64 - 18)..=(b2 as i64 + 18), true)
+                } else {
+                    all_starts_only.clone()
+                };
+                lookups += check_against_a_scan(&pool_with(spacing, bytes), &probes);
+            }
+        }
+    }
+    println!("exhaustive_byte_layer_bitmap: {lookups} lookups checked against a scan, {:.1?}", started.elapsed());
+}
+
+/// The lengths are the layout of the accounts that exist: a tick array of 38 header bytes and 88 slots of 64, a pool with its 158 bitmap bytes.
+#[test]
+fn account_lengths_are_the_deployed_layout() {
+    assert_eq!(
+        (BITMAP_LEN, POOL_LEN, POSITION_LEN, TICK_LEN, TICK_ARRAY_SIZE, TICK_ARRAY_HEADER_LEN, TICK_ARRAY_LEN),
+        (158, 378, 138, 64, 88, 38, 5670)
+    );
+}
+
+/// The initialized flag is one byte: 0 is an account that was never initialized (it decodes, as not initialized), 1 is initialized, anything else is not an account of this program.
+#[test]
+fn the_initialized_byte_is_zero_or_one() {
+    let blank = vec![0u8; POOL_LEN];
+    assert!(!Pool::unpack(&blank).unwrap().is_initialized);
+    let blank = vec![0u8; POSITION_LEN];
+    assert!(!Position::unpack(&blank).unwrap().is_initialized);
+    let mut data = vec![0u8; POOL_LEN];
+    data[0] = 1;
+    assert!(Pool::unpack(&data).unwrap().is_initialized);
+    data[0] = 2;
+    assert_eq!(Pool::unpack(&data), Err(ProgramError::InvalidAccountData));
+    let mut data = vec![0u8; POSITION_LEN];
+    data[0] = 1;
+    assert!(Position::unpack(&data).unwrap().is_initialized);
+    data[0] = 255;
+    assert_eq!(Position::unpack(&data), Err(ProgramError::InvalidAccountData));
+}
+
+/// A bitmap with every bit set, those past the band included (the program never sets them): no array is found past the last one of the band, in either direction, and a start far
+/// beyond the band finds the last array.
+#[test]
+fn a_full_bitmap_has_no_array_past_the_band() {
+    let pool = Pool { tick_spacing: 8, tick_array_bitmap: [0xFF; BITMAP_LEN], ..Pool::default() };
+    let span = 704;
+    let first = -444224;
+    let at = |bit: i32| first + bit * span;
+    let bits = tick_array_count(8) as i32;
+    assert_eq!(pool.next_initialized_array(at(bits - 1), false), None);
+    assert_eq!(pool.next_initialized_array(at(bits - 2), false), Some(at(bits - 1)));
+    assert_eq!(pool.next_initialized_array(at(bits + 600), true), Some(at(bits - 1)));
+    assert_eq!(pool.next_initialized_array(at(bits), true), Some(at(bits - 1)));
+    assert_eq!(pool.next_initialized_array(at(0), false), Some(at(1)));
+    assert_eq!(pool.next_initialized_array(at(0), true), None);
+    assert!(!pool.array_initialized(at(bits)), "the first start past the band has no bit");
+
+    // Only the first bit past the band is set (it shares a byte with the last bits of the band): it is not an array.
+    let mut bitmap = [0u8; BITMAP_LEN];
+    bitmap[bits as usize / 8] = 1 << (bits % 8);
+    let pool = Pool { tick_spacing: 8, tick_array_bitmap: bitmap, ..Pool::default() };
+    assert_eq!(pool.next_initialized_array(at(0), false), None);
+    assert_eq!(pool.next_initialized_array(at(bits - 1), true), None);
+}

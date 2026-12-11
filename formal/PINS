@@ -2,3 +2,4 @@
 # the file changes its line, and the replay tests in program/ and clmm/ run against the new file.
 LEAN_FEES_VECTORS_SHA256=5f10dabb0b277f24aead92db167796aa8373022205794e6df0d5b4ae39faca18
 LEAN_CLMM_VECTORS_SHA256=c25dcafe55e97f5103dab8552405240709a65cc56b7f9235abff44b06391c2a4
+LEAN_CLMM_STATE_VECTORS_SHA256=72caaaecdb89a626b5b51480be55c0d5b29aca76fc69bdab16c1fd0a1af52f22
